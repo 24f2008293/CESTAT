@@ -7,7 +7,7 @@ import re
 
 import httpx
 
-from extractor.key_points_extractor import extract_with_gemini, extract_with_rules
+from extractor.key_points_extractor import _locate_body_text, extract_with_gemini, extract_with_rules
 
 
 CASE_C_51996_2024 = """
@@ -309,4 +309,91 @@ def test_gemini_failure_is_logged(monkeypatch, caplog) -> None:
         res = extract_with_gemini("1. The appeal is allowed.", case_no="C/999/2024", api_key="fake-key")
     assert res is None
     assert any("Gemini extraction failed" in rec.message for rec in caplog.records)
+
+
+def test_locate_body_text_preserves_short_opening_sentence() -> None:
+    text = (
+        "FINAL ORDER NO. 59999/2024\n"
+        "DATE OF DECISION: 04.11.2024\n"
+        "We find no merit in this appeal.\n"
+        "The appellant claimed exemption under Notification No. 12/2012-CE.\n"
+        "The appeal is dismissed.\n"
+    )
+    body = _locate_body_text(text)
+    assert body.startswith("We find no merit in this appeal.")
+
+
+def test_common_order_pairs_each_appeal_with_its_own_appellant_block() -> None:
+    text = """
+    CUSTOMS APPEAL NO: 85142 OF 2024
+    Jalak Exports
+    … Appellant
+    versus
+    Commissioner of Customs
+    …Respondent
+    WITH
+    CUSTOMS APPEAL NO: 85144 OF 2024
+    WITH
+    CUSTOMS APPEAL NO: 85145 OF 2024
+    Manoj Kumar Jain
+    … Appellant
+    versus
+    Commissioner of Customs
+    …Respondent
+    APPEARANCE:
+    Shri A for Appellant
+    CORAM:
+    HON'BLE MR C J MATHEW, MEMBER (TECHNICAL)
+    FINAL ORDER NO: 86679-86681/2024
+    DATE OF DECISION: 05/11/2024
+    1. Jalak Exports imported rough diamonds and Manoj Kumar Jain is the partner.
+    2. The appeals are allowed by way of remand.
+    """
+    ins = extract_with_rules(text, case_no="C/85142/2024")
+    # 85144 has no separate appellant block before the next WITH; 85145 belongs to Manoj Kumar Jain
+    assert ("C/85142/2024", "Jalak Exports") in ins.appeal_appellant_pairs
+    assert ("C/85145/2024", "Manoj Kumar Jain") in ins.appeal_appellant_pairs
+    assert ("C/85144/2024", "Manoj Kumar Jain") not in ins.appeal_appellant_pairs
+
+
+def test_disposition_negation_misc_disposal_pronounced_and_fails_rejected() -> None:
+    negated = """
+    DATE OF DECISION: 04.11.2024
+    1. We find no reason to allow the appeal on merits.
+    """
+    assert extract_with_rules(negated, case_no="C/201/2024").disposition == "Dismissed"
+
+    misc_after_dismissal = """
+    DATE OF DECISION: 04.11.2024
+    25. We dismiss the appeal filed by the Revenue. The Cross-Objections and Misc. Application also stand disposed of.
+    (Pronounced on 04.11.2024)
+    """
+    assert extract_with_rules(misc_after_dismissal, case_no="ST/202/2024").disposition == "Dismissed"
+
+    fails_text = """
+    DATE OF DECISION: 04.11.2024
+    9. Consequently, the appeal fails.
+    (Pronounced on 04.11.2024)
+    """
+    assert extract_with_rules(fails_text, case_no="E/203/2024").disposition == "Dismissed"
+
+    rejected_text = """
+    DATE OF DECISION: 04.11.2024
+    9. The appeal is rejected.
+    (Pronounced on 04.11.2024)
+    """
+    assert extract_with_rules(rejected_text, case_no="C/204/2024").disposition == "Dismissed"
+
+
+def test_sections_no_cblr_default_for_non_broker_and_keep_same_section_across_acts() -> None:
+    text = """
+    DATE OF DECISION: 04.11.2024
+    1. The appellant contravened Regulation 5 of the Import Regulations in a non-broker valuation dispute.
+    2. Demand was raised under Section 11A of Central Excise Act, 1944 and compared with Section 11A of Customs Act, 1962.
+    3. The appeal is dismissed.
+    """
+    ins = extract_with_rules(text, case_no="E/301/2024")
+    assert not any("CBLR, 2018" in s for s in ins.sections_cited)
+    assert "Section 11A of Central Excise Act, 1944" in ins.sections_cited
+    assert "Section 11A of Customs Act, 1962" in ins.sections_cited
 

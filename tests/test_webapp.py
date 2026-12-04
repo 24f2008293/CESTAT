@@ -36,7 +36,9 @@ def test_web_app_routes_and_security(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(app)
 
     assert client.get("/health").json() == {"status": "ok"}
-    assert client.get("/").status_code == 200
+    home_resp = client.get("/")
+    assert home_resp.status_code == 200
+    assert '<option value="Unknown">Unknown</option>' in home_resp.text
 
     stats = client.get("/api/stats").json()
     assert stats["total_orders"] == 1

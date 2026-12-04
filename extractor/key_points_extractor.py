@@ -111,6 +111,7 @@ class ExtractedOrderInsights:
     date_of_decision: str = ""
     related_appeals: list[str] = field(default_factory=list)
     all_appellants: list[str] = field(default_factory=list)
+    appeal_appellant_pairs: list[tuple[str, str]] = field(default_factory=list)
     core_issue: str = ""
     key_points: list[str] = field(default_factory=list)
     ratio_decidendi: str = ""
@@ -120,10 +121,59 @@ class ExtractedOrderInsights:
     extractor_used: str = "rules"
 
 
-def _extract_common_order_entities(text: str, primary_case_no: str = "") -> tuple[list[str], list[str]]:
-    """Extract all appeal numbers and all appellant names from the cause-title header."""
-    header_end = re.search(r"\b(?:APPEARANCE|CORAM)\s*:", text[:6500], re.IGNORECASE)
-    head = text[: header_end.start()] if header_end else text[:3500]
+def _extract_appellant_from_block(blk: str) -> str:
+    """Extract a single appellant name from its own cause-title block."""
+    # Restrict to the appellant half before 'versus' / 'Vs.'
+    app_half = re.split(r"\n\s*(?:versus|vs\.?)\b", blk, maxsplit=1, flags=re.IGNORECASE)[0]
+    m_app = re.search(
+        r"(?:passed\s+by[^\]]+\]\s*|\]\s*|\)\s*\n|\bOF\s+\d{4}\s*\n)([\s\S]{2,350}?)(?:\n\s*|[ \t]+)[.\u2026:]*\s*Appellants?\s*(?:\n|$)",
+        app_half,
+        re.IGNORECASE,
+    )
+    if not m_app:
+        m_app = re.search(
+            r"(?:^|\n)([A-Z][A-Za-z0-9&.,'()/\-\s]{2,180}?)(?:\n|[ \t]+)[.\u2026:]*\s*Appellants?\s*(?:\n|$)",
+            app_half,
+            re.IGNORECASE,
+        )
+    if not m_app:
+        return ""
+    candidate_lines = [
+        re.sub(r"\s+", " ", ln).strip(" .\u2026:-")
+        for ln in m_app.group(1).splitlines()
+        if ln.strip()
+    ]
+    cleaned_lines: list[str] = []
+    for ln in candidate_lines:
+        if ln.startswith("[") or ln.startswith("(") or re.match(r"^(?:Arising|passed|Order|Appeal|CUSTOMS|EXCISE|SERVICE)", ln, re.I):
+            continue
+        if re.match(r"^\d+[\s,/\-]", ln):
+            break
+        if re.search(r"\b(?:Floor|Tower|Building|Road|Marg|Street|Estate|Area|Nagar|Plaza|Chambers|Apartment|Suit|Suite|PIN|Mumbai|Delhi|Surat|Gujarat|Gujrat|Maharashtra|Rajasthan|Uttarakhand)\b|\d{6}", ln, re.I):
+            break
+        cleaned_lines.append(ln)
+        if len(cleaned_lines) >= 2:
+            break
+    if not cleaned_lines:
+        return ""
+    name = re.sub(r"\s+", " ", " ".join(cleaned_lines)).strip(" ,.")
+    name = re.sub(r"^M/s\.?\s+", "", name, flags=re.I)
+    if len(name) < 3 or "VERSUS" in name.upper():
+        return ""
+    return name
+
+
+def _extract_common_order_entities(
+    text: str,
+    primary_case_no: str = "",
+) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """Extract all appeal numbers, appellants, and per-block (appeal_no, appellant) pairs."""
+    header_end = re.search(
+        r"\b(?:APPEARANCE\s*:|CORAM\s*:|FINAL\s+ORDER\s+NO|DATE\s+OF\s+(?:HEARING|DECISION))",
+        text[:6500],
+        re.IGNORECASE,
+    )
+    head = text[: header_end.start()] if header_end else text[:2000]
 
     appeals: list[str] = []
     seen_appeals: set[str] = set()
@@ -132,7 +182,6 @@ def _extract_common_order_entities(text: str, primary_case_no: str = "") -> tupl
         appeals.append(norm_primary)
         seen_appeals.add(norm_primary)
 
-    # Match "CUSTOMS APPEAL NO: 85142 OF 2024", "Service Tax Appeal No. 50041 of 2017"
     appeal_pat = re.compile(
         r"\b(CUSTOMS|CENTRAL\s+EXCISE|EXCISE|SERVICE\s+TAX|ANTI-?DUMPING|CST)\s+"
         r"APPEAL\s+NO\.?\s*[:\-]?\s*(\d{1,7})\s+OF\s+(\d{4})\b",
@@ -146,57 +195,37 @@ def _extract_common_order_entities(text: str, primary_case_no: str = "") -> tupl
             seen_appeals.add(code)
             appeals.append(code)
 
-    # Extract appellants from each "<Appellant> ... Appellant(s) versus <Respondent>" block
     appellants: list[str] = []
     seen_apps: set[str] = set()
-    # Split cause title into blocks separated by WITH / AND or Appeal No headings
+    pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
     blocks = re.split(
         r"\n\s*(?:WITH|AND)\s*\n|(?=(?:CUSTOMS|CENTRAL\s+EXCISE|EXCISE|SERVICE\s+TAX|ANTI-?DUMPING)\s+APPEAL\s+NO)",
         head,
         flags=re.IGNORECASE,
     )
     for blk in blocks:
-        # Look for lines before "... Appellant" (including inline "Name ...Appellant")
-        m_app = re.search(
-            r"(?:passed\s+by[^\]]+\]\s*|\]\s*|\)\s*\n)([\s\S]{3,350}?)(?:\n\s*|[ \t]+)[.\u2026:]*\s*Appellants?\b",
-            blk,
-            re.IGNORECASE,
-        )
-        if not m_app:
-            m_app = re.search(
-                r"\n([A-Z][A-Za-z0-9&.,'()/\-\s]{2,180}?)(?:\n|[ \t]+)[.\u2026:]*\s*Appellants?\b",
-                blk,
-                re.IGNORECASE,
-            )
-        if not m_app:
+        m_ap = appeal_pat.search(blk)
+        blk_appeal = ""
+        if m_ap:
+            kind_key = re.sub(r"\s+", " ", m_ap.group(1).upper())
+            blk_appeal = f"{APPEAL_PREFIX_MAP.get(kind_key, 'O')}/{m_ap.group(2)}/{m_ap.group(3)}"
+        elif len(appeals) == 1:
+            blk_appeal = appeals[0]
+
+        name = _extract_appellant_from_block(blk)
+        if not name:
             continue
-        candidate_lines = [
-            re.sub(r"\s+", " ", ln).strip(" .\u2026:-")
-            for ln in m_app.group(1).splitlines()
-            if ln.strip()
-        ]
-        # Skip address/pin/floor/road lines; keep company/person name
-        cleaned_lines: list[str] = []
-        for ln in candidate_lines:
-            if ln.startswith("[") or ln.startswith("(") or re.match(r"^(?:Arising|passed|Order|Appeal)", ln, re.I):
-                continue
-            if re.match(r"^\d+[\s,/\-]", ln):
-                break
-            if re.search(r"\b(?:Floor|Tower|Building|Road|Marg|Street|Estate|Area|Nagar|Plaza|Chambers|Apartment|Suit|Suite|PIN|Mumbai|Delhi|Surat|Gujarat|Gujrat|Maharashtra|Rajasthan|Uttarakhand)\b|\d{6}", ln, re.I):
-                break
-            cleaned_lines.append(ln)
-            if len(cleaned_lines) >= 2:
-                break
-        if not cleaned_lines:
-            continue
-        name = re.sub(r"\s+", " ", " ".join(cleaned_lines)).strip(" ,.")
-        name = re.sub(r"^M/s\.?\s+", "", name, flags=re.I)
         key = re.sub(r"[^a-z0-9]", "", name.lower())
-        if len(name) >= 3 and key and key not in seen_apps and "VERSUS" not in name.upper():
+        if key and key not in seen_apps:
             seen_apps.add(key)
             appellants.append(name)
+        if blk_appeal and (blk_appeal, name) not in seen_pairs:
+            seen_pairs.add((blk_appeal, name))
+            pairs.append((blk_appeal, name))
 
-    return appeals, appellants
+    return appeals, appellants, pairs
 
 
 def _strip_headers_and_footnotes(text: str, case_no: str = "", related_appeals: list[str] | None = None) -> str:
@@ -332,33 +361,46 @@ def _locate_body_text(text: str) -> str:
     )
     body = text[matches[-1].end() :] if matches else text
 
-    # Strip leading date lines, "PER: <Judge>" lines, and standalone judge/author name lines
-    leading_noise = [
-        r"^\s*(?:DATE\s*[:\-]?\s*)?\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}\s*(?:\n|$)",
-        r"^\s*(?:PER\s*:?\s*[^\n]{2,70}|ORDERSHEET)\s*(?:\n|$)",
-        r"^\s*(?:HON'BLE\s+|JUSTICE\s+|DR\.?\s+|SHRI\s+|MS\.?\s+)*(?:[A-Z][A-Z.\s]{2,45}):?\s*(?:\n|$)",
-    ]
+    # Strip leading date lines, "PER: <Judge>" lines, and single-line ALL-CAPS judge/author headers
+    leading_ci_noise = (
+        r"^[ \t]*(?:DATE[ \t]*[:\-]?[ \t]*)?\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}[ \t]*(?:\n|$)",
+        r"^[ \t]*(?:PER[ \t]*:[^\n]{2,70}|ORDERSHEET)[ \t]*(?:\n|$)",
+    )
+    leading_cs_author = (
+        r"^[ \t]*(?:HON'BLE[ \t]+|JUSTICE[ \t]+|DR\.?[ \t]+|SHRI[ \t]+|MS\.?[ \t]+)*"
+        r"(?:[A-Z][A-Z.]{1,18}(?:[ \t]+[A-Z][A-Z.]{0,18}){1,4}):?[ \t]*(?:\n|$)"
+    )
     for _ in range(6):
         changed = False
-        for pat in leading_noise:
+        for pat in leading_ci_noise:
             new_body = re.sub(pat, "", body, count=1, flags=re.IGNORECASE)
             if new_body != body:
                 body = new_body
                 changed = True
+        new_body = re.sub(leading_cs_author, "", body, count=1)
+        if new_body != body:
+            body = new_body
+            changed = True
         if not changed:
             break
 
     # Strip inline leading "05/11/2024 PER: C. J. MATHEW " if reflowed on same line
     body = re.sub(
-        r"^(?:\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}\s+)?PER\s*:\s*(?:(?:JUSTICE|DR\.?|MR\.?|MS\.?)\s+)?(?:[A-Z]\.?\s*){0,4}[A-Z]{2,}(?:\s+[A-Z]{2,})*:?\s+",
+        r"^(?:\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}[ \t]+)?PER[ \t]*:[ \t]*(?:(?:JUSTICE|DR\.?|MR\.?|MS\.?)[ \t]+)?(?:[A-Z]\.?[ \t]*){0,4}[A-Z]{2,}(?:[ \t]+[A-Z]{2,})*:?[ \t]+",
         "",
         body.lstrip(),
         flags=re.IGNORECASE,
     )
 
-    # Strip trailing signature / pronouncement block
+    # Strip trailing signature / pronouncement / Chennai DRAFT dispatch blocks
     body = re.sub(
-        r"[\[(](?:Order|Dictated|Pronounced)[^\n]*(?:pronounced|dictated|open\s+court)[\s\S]{0,700}$",
+        r"(?:[\[(](?:Order|Operative[ \t]+part|Dictated|Pronounced)[^\n]*(?:pronounced|dictated|open[ \t]+court|\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4})|\b(?:Order|Dictated)[ \t]+and[ \t]+pronounced[ \t]+in[ \t]+the[ \t]+open[ \t]+court\b)[\s\S]{0,900}$",
+        "",
+        body,
+        flags=re.IGNORECASE,
+    )
+    body = re.sub(
+        r"\n[ \t]*DRAFT[ \t]*\n[ \t]*Remarks[\s\S]{0,600}$",
         "",
         body,
         flags=re.IGNORECASE,
@@ -475,6 +517,13 @@ def _classify_disposition(body_text: str, sentences: list[str] | None = None) ->
     if not zone:
         return "Unknown"
 
+    # Negation patterns (e.g., "no reason to allow", "not inclined to allow") -> Dismissed
+    if re.search(
+        r"\b(?:no\s+reason\s+to\s+allow|not\s+inclined\s+to\s+allow|cannot\s+be\s+allowed|"
+        r"unable\s+to\s+allow|decline\s+to\s+allow|no\s+merit\s+in\s+(?:the\s+)?appeal)\b",
+        zone,
+    ):
+        return "Dismissed"
     if re.search(
         r"\b(?:appeal[s]?\s+(?:is|are|stands?|stand)[,\s]+(?:(?:accordingly|therefore)[,\s]+)?(?:partly\s+allowed|allowed\s+in\s+part|partially\s+allowed)|"
         r"partly\s+allowed|allowed\s+in\s+part)\b",
@@ -496,17 +545,18 @@ def _classify_disposition(body_text: str, sentences: list[str] | None = None) ->
     ):
         return "Remanded"
     if re.search(
-        r"\bappeal[s]?\s+(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+dismissed\b|"
+        r"\bappeal[s]?\s+(?:filed\s+by\s+(?:the\s+)?(?:appellant|revenue|department|assessee)[s]?\s+)?(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+(?:dismissed|rejected)\b|"
         r"\b(?:we|to)\s+dismiss\s+the\s+appeal[s]?\b|"
-        r"\bdismiss\s+the\s+appeal[s]?\b",
+        r"\bdismiss\s+the\s+appeal[s]?\b|"
+        r"\bappeal[s]?\s+(?:dismissed|fails?)\b",
         zone,
     ):
         return "Dismissed"
     if re.search(
-        r"\bappeal[s]?\s+(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+allowed\b|"
-        r"\b(?:we|to)\s+allow\s+the\s+appeal[s]?\b|"
+        r"\bappeal[s]?\s+(?:filed\s+by\s+(?:the\s+)?(?:appellant|revenue|department|assessee)[s]?\s+)?(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+allowed\b|"
+        r"\b(?:we|to|by)\s+(?:allow|allowing)\s+the\s+appeal[s]?\b|"
         r"\ballow\s+the\s+appeal[s]?\b|"
-        r"\bappeal[s]?\s+succeed[s]?\b",
+        r"\bappeal[s]?\s+(?:allowed|succeed[s]?)\b",
         zone,
     ):
         return "Allowed"
@@ -535,10 +585,10 @@ def _detect_governing_statutes(text: str, case_no: str = "") -> tuple[str, str, 
                 break
 
     default_reg = ""
-    for candidate in ("CBLR, 2018", "CHALR, 1984"):
-        if candidate in found_acts:
-            default_reg = candidate
-            break
+    if "CBLR, 2018" in found_acts or re.search(r"\bcustoms\s+broker\b", text, re.IGNORECASE):
+        default_reg = "CBLR, 2018"
+    elif "CHALR, 1984" in found_acts or re.search(r"\bcustoms\s+house\s+agent\b", text, re.IGNORECASE):
+        default_reg = "CHALR, 1984"
 
     default_rule = ""
     for candidate in (
@@ -568,7 +618,7 @@ def _normalize_statute_tail(tail: str, kind: str, default_act: str, default_rule
     lower = t.lower()
     if kind == "Regulation":
         if not t or lower in ("ibid", "the said regulation", "the said regulations", "the regulations", "the 2018 regulations"):
-            return default_reg or "CBLR, 2018"
+            return default_reg
         return t
     if kind == "Rule":
         if not t or lower in ("ibid", "the rules", "the said rules"):
@@ -615,8 +665,8 @@ def _extract_sections_cited(text: str, case_no: str = "") -> list[str]:
         re.IGNORECASE,
     )
 
-    # Track citations keyed by (kind, num_norm) so bare citations merge into statute-qualified ones.
-    merged: dict[tuple[str, str], tuple[str, str]] = {}
+    # Track citations keyed by (kind, num_norm, statute_norm) so distinct Acts never merge.
+    merged: dict[tuple[str, str, str], tuple[str, str]] = {}
 
     for m in compound_pat.finditer(flat):
         raw_kind = m.group(1).lower()
@@ -635,10 +685,8 @@ def _extract_sections_cited(text: str, case_no: str = "") -> list[str]:
             # Ignore obvious year/currency false hits
             if len(clean_num) == 4 and clean_num.startswith(("19", "20")):
                 continue
-            key = (kind, clean_num.lower())
-            existing = merged.get(key)
-            if existing is None or (not existing[1] and statute):
-                merged[key] = (clean_num, statute)
+            key = (kind, clean_num.lower(), statute.lower())
+            merged.setdefault(key, (clean_num, statute))
 
     # Extract quoted CBLR 2018 regulations like "13. Engagement or employment of persons.- ... (12) The Customs Broker..."
     if default_reg == "CBLR, 2018":
@@ -648,14 +696,22 @@ def _extract_sections_cited(text: str, case_no: str = "") -> list[str]:
             re.IGNORECASE,
         ):
             reg_code = f"{m.group(1)}({m.group(2)})"
-            merged.setdefault(("Regulation", reg_code.lower()), (reg_code, "CBLR, 2018"))
+            merged.setdefault(("Regulation", reg_code.lower(), "cblr, 2018"), (reg_code, "CBLR, 2018"))
         for m in re.finditer(
             r"\b13\.\s+Engagement\s+or\s+employment\s+of\s+persons\b[\s\S]{0,160}?\((\d{1,2})\)\s+The\s+Customs\s+Broker",
             flat,
             re.IGNORECASE,
         ):
             reg_code = f"13({m.group(1)})"
-            merged.setdefault(("Regulation", reg_code.lower()), (reg_code, "CBLR, 2018"))
+            merged.setdefault(("Regulation", reg_code.lower(), "cblr, 2018"), (reg_code, "CBLR, 2018"))
+
+    # Drop bare citations when a statute-qualified citation exists for the same (kind, num_norm)
+    qualified_nums = {(k, n) for (k, n, s) in merged if s}
+    filtered_entries = [
+        ((k, n, s), val)
+        for (k, n, s), val in merged.items()
+        if s or (k, n) not in qualified_nums
+    ]
 
     # Also capture Notification No. and Circular No. (keeping longest version when one prefixes another)
     raw_extras: list[str] = []
@@ -679,7 +735,7 @@ def _extract_sections_cited(text: str, case_no: str = "") -> list[str]:
     # ensure canonical formatting "<Kind> <Num> of <Statute>"
     results: list[str] = []
     seen_labels: set[str] = set()
-    for (kind, _), (num, statute) in merged.items():
+    for (kind, _, _), (num, statute) in filtered_entries:
         label = f"{kind} {num} of {statute}" if statute else f"{kind} {num}"
         norm_key = label.lower()
         if norm_key not in seen_labels:
@@ -875,21 +931,24 @@ def _token_overlap(a: str, b: str) -> float:
 
 def _extract_per_appellant_findings(
     sentences: list[str],
-    all_appellants: list[str],
+    appeal_appellant_pairs: list[tuple[str, str]],
     related_appeals: list[str],
     core_issue: str,
 ) -> list[tuple[int, str]]:
-    """For common orders, gather at least one finding specific to each appellant or appeal."""
-    if len(all_appellants) <= 1 and len(related_appeals) <= 1:
+    """For common orders, gather at least one finding specific to each (appeal, appellant) pair."""
+    if len(appeal_appellant_pairs) <= 1 and len(related_appeals) <= 1:
         return []
 
     findings: list[tuple[int, str]] = []
     used_indices: set[int] = set()
 
-    # Match each appellant by distinguishing surname/company token
-    for idx_app, app_name in enumerate(all_appellants):
-        tokens = [t for t in re.findall(r"[A-Za-z]{4,}", app_name) if t.lower() not in {"india", "private", "limited", "exports", "travels", "shri"}]
-        appeal_num = related_appeals[idx_app].split("/")[1] if idx_app < len(related_appeals) and "/" in related_appeals[idx_app] else ""
+    for idx_pair, (ap_no, app_name) in enumerate(appeal_appellant_pairs):
+        tokens = [
+            t
+            for t in re.findall(r"[A-Za-z]{4,}", app_name)
+            if t.lower() not in {"india", "private", "limited", "exports", "travels", "shri"}
+        ]
+        appeal_num = ap_no.split("/")[1] if "/" in ap_no else ""
         matched = False
         for idx, sent in enumerate(sentences):
             if idx in used_indices or _is_operative_sentence(sent):
@@ -899,22 +958,21 @@ def _extract_per_appellant_findings(
             hit_name = tokens and all(t.lower() in sent.lower() for t in tokens[:2])
             hit_appeal = appeal_num and appeal_num in sent
             if hit_name or hit_appeal:
-                tag = f"[{app_name}" + (f" ({related_appeals[idx_app]})" if idx_app < len(related_appeals) else "") + "]"
+                tag = f"[{app_name} ({ap_no})]" if ap_no else f"[{app_name}]"
                 findings.append((idx, f"{tag} {sent}"))
                 used_indices.add(idx)
                 matched = True
                 break
-        if not matched and idx_app == 0:
+        if not matched and idx_pair == 0:
             for idx, sent in enumerate(sentences):
                 if idx in used_indices or _is_operative_sentence(sent) or _token_overlap(sent, core_issue) > 0.8:
                     continue
                 if re.search(r"\b(?:the\s+importer|the\s+first\s+appellant|redemption|confiscat)\b", sent, re.IGNORECASE):
-                    tag = f"[{app_name}" + (f" ({related_appeals[idx_app]})" if idx_app < len(related_appeals) else "") + "]"
+                    tag = f"[{app_name} ({ap_no})]" if ap_no else f"[{app_name}]"
                     findings.append((idx, f"{tag} {sent}"))
                     used_indices.add(idx)
                     break
 
-    # Also capture appeal-number specific sentences (e.g., "In Appeal No. 50041/2017...")
     for ap in related_appeals:
         mid = ap.split("/")[1] if "/" in ap else ap
         if any(ap in f[1] for f in findings):
@@ -933,7 +991,7 @@ def _extract_per_appellant_findings(
 def _extract_key_points_and_ratio(
     sentences: list[str],
     core_issue: str,
-    all_appellants: list[str],
+    appeal_appellant_pairs: list[tuple[str, str]],
     related_appeals: list[str],
 ) -> tuple[list[str], str]:
     # 1. Pick distinct Ratio Decidendi FIRST from tribunal reasoning sentences (or empty if unsure).
@@ -949,7 +1007,7 @@ def _extract_key_points_and_ratio(
     ratio = ratio_candidates[0][2] if ratio_candidates else ""
 
     # 2. Pick common-order per-appellant findings if applicable.
-    common_findings = _extract_per_appellant_findings(sentences, all_appellants, related_appeals, core_issue)
+    common_findings = _extract_per_appellant_findings(sentences, appeal_appellant_pairs, related_appeals, core_issue)
 
     # 3. Pick top key points, strictly avoiding duplicating core_issue or ratio_decidendi.
     scored: list[tuple[int, int, str]] = []
@@ -1003,14 +1061,14 @@ def _extract_key_points_and_ratio(
 
 def extract_with_rules(text: str, case_no: str = "") -> ExtractedOrderInsights:
     """Deterministic, high-precision legal NLP extraction for CESTAT orders."""
-    related_appeals, all_appellants = _extract_common_order_entities(text, primary_case_no=case_no)
+    related_appeals, all_appellants, pairs = _extract_common_order_entities(text, primary_case_no=case_no)
     cleaned = _strip_headers_and_footnotes(text, case_no=case_no, related_appeals=related_appeals)
     final_order_no, coram, doh, dod = _extract_header_metadata(cleaned)
     body = _locate_body_text(cleaned)
     sentences = _split_sentences(body)
 
     core_issue = _extract_core_issue(sentences, related_appeals, all_appellants)
-    key_points, ratio = _extract_key_points_and_ratio(sentences, core_issue, all_appellants, related_appeals)
+    key_points, ratio = _extract_key_points_and_ratio(sentences, core_issue, pairs, related_appeals)
     disposition = _classify_disposition(body, sentences)
     sections_cited = _extract_sections_cited(cleaned, case_no=case_no)
     cases_cited = _extract_cases_cited(cleaned)
@@ -1022,6 +1080,7 @@ def extract_with_rules(text: str, case_no: str = "") -> ExtractedOrderInsights:
         date_of_decision=dod,
         related_appeals=related_appeals,
         all_appellants=all_appellants,
+        appeal_appellant_pairs=pairs,
         core_issue=core_issue,
         key_points=key_points,
         ratio_decidendi=ratio,
