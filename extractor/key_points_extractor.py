@@ -497,13 +497,23 @@ def _strip_quoted_blocks(text: str) -> str:
 
 
 def _extract_final_operative_paragraph(body_text: str) -> str:
-    """Return ONLY the final operative paragraph before pronouncement/signature blocks."""
+    """Return ONLY the final operative paragraph for the main appeal, skipping misc-only trailing paragraphs."""
     if not body_text or not body_text.strip():
         return ""
     para_text = re.sub(r"\n(?=(?:\d{1,3}(?:\.\d{1,2})?\.|[a-z]\))\s+[A-Z])", "\n\n", body_text.strip())
     paragraphs = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n+", para_text) if p.strip()]
     if not paragraphs:
         return ""
+
+    misc_only_pat = re.compile(
+        r"\b(?:misc(?:ellaneous)?\.?\s*application[s]?|stay\s+(?:petition|application)[s]?|"
+        r"cross[\-\s]?objection[s]?|early\s+hearing|condonation\s+of\s+delay|\bM\.?A\.?\b|\bC\.?O\.?D\.?\b)\b",
+        re.IGNORECASE,
+    )
+    for para in reversed(paragraphs):
+        if misc_only_pat.search(para) and not re.search(r"\bappeal[s]?\b", para, re.IGNORECASE):
+            continue
+        return para
     return paragraphs[-1]
 
 

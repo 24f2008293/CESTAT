@@ -397,3 +397,14 @@ def test_sections_no_cblr_default_for_non_broker_and_keep_same_section_across_ac
     assert "Section 11A of Central Excise Act, 1944" in ins.sections_cited
     assert "Section 11A of Customs Act, 1962" in ins.sections_cited
 
+
+def test_numbered_misc_application_paragraph_does_not_override_appeal_allowed() -> None:
+    text = """
+    DATE OF DECISION: 04.11.2024
+    10. In view of the foregoing discussion, the appeal is allowed with consequential relief.
+    11. Miscellaneous Application is also disposed of accordingly.
+    (Pronounced in the open court on 04.11.2024)
+    """
+    ins = extract_with_rules(text, case_no="C/401/2024")
+    assert ins.disposition == "Allowed"
+
