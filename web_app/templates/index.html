@@ -875,6 +875,7 @@
                   ${esc(order.order_date)}
                 </span>
                 ${order.final_order_no ? `<span class="fo-badge">FO ${esc(order.final_order_no)}</span>` : ""}
+                ${(order.related_appeals && order.related_appeals.length > 1) ? `<span class="fo-badge" style="background:#eef2ff;color:#3730a3;">Common Order: ${esc(order.related_appeals.join(", "))}</span>` : ""}
               </div>
               <span class="disp-badge ${dispClass(order.disposition)}">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -885,7 +886,7 @@
             </div>
 
             <div class="parties-box">
-              ${esc(order.appellant)} <span class="parties-vs">vs</span> ${esc(order.respondent)}
+              ${esc((order.all_appellants && order.all_appellants.length > 1) ? order.all_appellants.join(" & ") : order.appellant)} <span class="parties-vs">vs</span> ${esc(order.respondent)}
             </div>
 
             <div class="core-issue-box">

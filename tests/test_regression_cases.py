@@ -1,0 +1,239 @@
+"""Regression tests for extraction quality on the 5 benchmark cases and core NLP rules."""
+
+from __future__ import annotations
+
+import re
+
+from extractor.key_points_extractor import extract_with_rules
+
+
+CASE_C_51996_2024 = """
+CUSTOMS, EXCISE & SERVICE TAX APPELLATE TRIBUNAL
+NEW DELHI
+PRINCIPAL BENCH- COURT NO. I
+Customs Appeal No. 51996 of 2024
+(Arising out of Order-in-Appeal No. 57/VPS/POLICY/2024 dated 12.09.2024 passed
+by the Commissioner of Customs (Airport & General), New Delhi.)
+M/s Dehasu Logistics India Pvt Ltd.,
+….Appellant
+Versus
+Commissioner of Customs
+….Respondent
+APPEARANCE:
+Shri Salil Arora, Advocate for the Appellant
+CORAM:
+HON'BLE MR. JUSTICE DILIP GUPTA, PRESIDENT
+HON'BLE MR. P.V. SUBBA RAO, MEMBER (TECHNICAL)
+DATE OF HEARING/ DECISION: November 04, 2024
+FINAL ORDER NO. 59432/2024
+
+JUSTICE DILIP GUPTA
+
+The order dated 12.09.2024 passed by the Commissioner of Customs (Airport & General), New Delhi1 revoking the Customs Broker License issued to the appellant and directing forfeiture of the security deposit and also imposing penalty of Rs. 50,000/- has been assailed in this appeal that has been filed by M/s. Dehasu Logistics India Pvt Ltd, New Delhi2.
+
+1 the Commissioner of Customs
+2 the appellant
+
+2
+C/51996/2024
+4. Paragraph 3 of the show cause notice is followed by paragraph 4:
+"4. Whereas from the above, it appears that the CB, M/s Dehasu Logistics India Pvt. Ltd. has violated the following regulations of CBLR 2018:
+10. Obligations of Customs Broker.-A Customs Broker shall-
+(d): advise his client to comply with the provisions of the Act;
+(e): exercise due diligence to ascertain the correctness of any information;
+(q): co-operate with the Customs authorities.
+13. Engagement or employment of persons.-
+(12) The Customs Broker shall exercise such supervision as may be necessary."
+5. Paragraph 5 states the appellant contravened regulations 10(d), 10(e) and 10(q) of the Customs Brokers Licensing Regulations 20183.
+6. It clearly transpires that the show cause notice does not even make an attempt to state the allegations concerning the four regulations.
+7. It was imperative for the officer issuing the show cause notice to precisely spell out the allegations pertaining to the regulations of which violation has been alleged.
+9. It is, therefore, not necessary to examine this order impugned because the order deserves to be set aside for the sole reason that the show cause notice, which is the foundation of the order, is absolutely vague.
+3 the 2018 Regulations
+10. In such circumstances, the impugned order dated 12.09.2024 passed by the Commissioner of Customs deserves to be set aside and is set aside. The appeal is, accordingly, allowed.
+(Order dictated in the Open Court)
+(JUSTICE DILIP GUPTA)
+PRESIDENT
+"""
+
+
+CASE_C_85112_2024 = """
+CUSTOMS, EXCISE AND SERVICE TAX APPELLATE TRIBUNAL
+MUMBAI
+WEST ZONAL BENCH
+CUSTOMS APPEAL NO: 85112 OF 2024
+[Arising out of Order-in-Original No: 67/CAC/PCC(G)/SJ/CBS-Adj dated 17th January 2023]
+Quick Clearing Agency
+… Appellant
+versus
+Principal Commissioner of Customs (General)
+…Respondent
+CORAM:
+HON'BLE MR C J MATHEW, MEMBER (TECHNICAL)
+HON'BLE MR AJAY SHARMA, MEMBER (JUDICIAL)
+FINAL ORDER NO: 86678/2024
+DATE OF HEARING: 06/05/2024
+DATE OF DECISION: 05/11/2024
+
+PER: C J MATHEW
+M/s Quick Clearing Agency, holding customs broker licence1,
+
+1 [customs broker licence no. 11/145]
+
+2
+C/85112/2024
+is before us challenging order2 of Principal Commissioner of Customs (General), Mumbai that revoked the said licence under regulation 14 of Customs Brokers Licensing Regulations, 2018 as well as forfeited the entire amount of security deposit besides imposing penalty of ₹ 50,000 under regulation 18 of Customs Brokers Licensing Regulations, 2018.
+2. Proceedings were initiated under the Customs Brokers Licensing Regulations, 2018 for breach of obligation in regulation 10(a), 10(d), 10(e), 10(i) and 10(n) of Customs Brokers Licensing Regulations, 2018.
+
+2 [order-in-original no.67/CAC/PCC(G)/SJ/CBS Adj dated 17th January 2023]
+
+6. We find it odd that the requirement of obtaining authorisation had been confused with being in contact with particular person in the company.
+7. Regulation 10(n) requires the customs broker to verify the correctness of particulars specified therein. The upholding of the charge on such flimsy presumptions is contrary to the intent of the said regulation.
+8. In view of the above the revocation of licence, forfeiture of security deposit and imposition of penalty have no basis and are set aside to allow the appeal
+(Order pronounced in the open court on 05/11/2024)
+"""
+
+
+CASE_C_85142_85144_2024 = """
+CUSTOMS, EXCISE AND SERVICE TAX APPELLATE TRIBUNAL
+MUMBAI
+WEST ZONAL BENCH
+CUSTOMS APPEAL NO: 85142 OF 2024
+[Arising out of Order-in-Appeal No: MUM-CUSTM-APSC-APP-871 to 874/2021-22]
+Jalak Exports
+14, Shakti Chambers, Raghunathapura, Surat
+… Appellant
+versus
+Commissioner of Customs (APSC)
+…Respondent
+WITH
+CUSTOMS APPEAL NO: 85144 OF 2024
+[Arising out of Order-in-Appeal No: MUM-CUSTM-APSC-APP-871 to 874/2021-22]
+Manoj Kumar Jain
+2-A, Megh Surmeon Appartment, Surat
+… Appellant
+versus
+Commissioner of Customs (APSC)
+…Respondent
+CORAM:
+HON'BLE MR C J MATHEW, MEMBER (TECHNICAL)
+HON'BLE MR AJAY SHARMA, MEMBER (JUDICIAL)
+FINAL ORDER NO: 86679-86680/2024
+DATE OF DECISION: 05/11/2024
+
+PER: C J MATHEW
+This appeal of M/s Jalak Exports lies against additional detriment of absolute confiscation arising from alleged overinvoicing of three lots of 'rough diamonds' imported against bill of entry no.. 2441859/15.03.2019 valued at Rs. 3,52,77,021.42 under section 111(m) of Customs Act, 1962.
+
+1 [order-in-appeal no. MUM-CUSTM-APSC-APP-871 to 874/2021-22]
+
+4
+C/85142 & 85144/2024
+The appeal of the importer was prompted by confiscation of goods that could be re-exported only by redemption on payment of ₹ 10,00,000 along with penalty of ₹ 20,00,000 under section 112 of Customs Act, 1962. Shri Manoj Kumar Jain is before us challenging the rejection of appeal by the first appellate authority.
+6. The Customs Act, 1962 does not prescribe destruction of confiscated goods which is an executive decision.
+7. In any case, the lack of match in the certificate is not a ground for absolute confiscation of the impugned goods. The absolute confiscation is, therefore, set aside.
+8. Valuation of imported goods in accordance with section 14 of Customs Act, 1962 and rule 3(4) of Customs Valuation (Determination of Value of Imported Goods) Rules, 2007 must follow sequential rules 4 to 9 under rule 12 of Customs Valuation (Determination of Value of Imported Goods) Rules, 2007.
+9. The goods are not liable to be confiscated absolutely and even such confiscation should limit itself to that portion of the goods that were misdeclared.
+10. The appeals are allowed by way of remand on the terms supra.
+"""
+
+
+CASE_C_85726_2024 = """
+CUSTOMS, EXCISE & SERVICE TAX APPELLATE TRIBUNAL
+MUMBAI
+Customs Appeal No. 85726 of 2024
+AMC Logistics (India) Private Limited
+…..Appellants
+VERSUS
+Principal Commissioner of Customs (General), Mumbai
+…..Respondent
+CORAM:
+HON'BLE MR. S.K. MOHANTY, MEMBER (JUDICIAL)
+HON'BLE MR. M.M. PARTHIBAN, MEMBER (TECHNICAL)
+FINAL ORDER NO. A/86674/2024
+Date of Decision: 04.11.2024
+
+PER : M.M. PARTHIBAN
+This appeal has been filed by M/s AMC Logistics (India) Private Limited assailing Order-in-Original No. 40/2023-24 dated 11.01.2024 passed by Principal Commissioner of Customs (General), Mumbai.
+2. The Department concluded that the appellants violated Regulations 10(d), 10(e), 10(m) and 10(n) of CBLR, 2018 and immediately suspended the CB license under Regulation 16(1) of ibid and initiated inquiry under Regulation 17 ibid.
+9. It is well settled principle of law that only in appropriate cases where immediate action is necessary, suspension is required to be adhered to.
+10. We find that in the present order, the Commissioner has not applied his mind on whether immediate action was necessary and thus the continuation of suspension fails.
+12. Therefore, by partly setting aside the impugned order, we allow the appeal in favour of the appellants.
+"""
+
+
+def _assert_no_header_or_footnote_noise(insights) -> None:
+    joined = " ".join([insights.core_issue, insights.ratio_decidendi, *insights.key_points])
+    assert not re.search(r"\bPER\s*:", joined, re.IGNORECASE)
+    assert "JUSTICE DILIP GUPTA" not in joined
+    assert "C J MATHEW" not in joined
+    assert "M.M. PARTHIBAN" not in joined
+    assert "[customs broker licence no." not in joined.lower()
+    assert "[order-in-original" not in joined.lower()
+
+
+def test_regression_c_51996_2024() -> None:
+    ins = extract_with_rules(CASE_C_51996_2024, case_no="C/51996/2024")
+    _assert_no_header_or_footnote_noise(ins)
+    assert ins.disposition == "Allowed"
+    assert "M/s. Dehasu Logistics India Pvt Ltd" in ins.core_issue
+    assert "Regulation 10(d) of CBLR, 2018" in ins.sections_cited
+    assert "Regulation 10(e) of CBLR, 2018" in ins.sections_cited
+    assert "Regulation 10(q) of CBLR, 2018" in ins.sections_cited
+    assert "Regulation 13(12) of CBLR, 2018" in ins.sections_cited
+    assert ins.ratio_decidendi not in ins.key_points
+
+
+def test_regression_c_85112_2024() -> None:
+    ins = extract_with_rules(CASE_C_85112_2024, case_no="C/85112/2024")
+    _assert_no_header_or_footnote_noise(ins)
+    assert ins.disposition == "Allowed"
+    # Footnote 1 must not break the opening sentence about M/s Quick Clearing Agency
+    assert "challenging order" in ins.core_issue.lower()
+    for reg in ("14", "18", "10(a)", "10(d)", "10(e)", "10(i)", "10(n)"):
+        assert f"Regulation {reg} of CBLR, 2018" in ins.sections_cited
+    assert ins.ratio_decidendi not in ins.key_points
+
+
+def test_regression_common_order_c_85142_and_c_85144_2024() -> None:
+    for primary in ("C/85142/2024", "C/85144/2024"):
+        ins = extract_with_rules(CASE_C_85142_85144_2024, case_no=primary)
+        _assert_no_header_or_footnote_noise(ins)
+        assert ins.disposition == "Remanded"
+        assert "C/85142/2024" in ins.related_appeals
+        assert "C/85144/2024" in ins.related_appeals
+        assert "Jalak Exports" in ins.all_appellants
+        assert "Manoj Kumar Jain" in ins.all_appellants
+        # Must not split on "no.." or "Rs." inside core_issue
+        assert "2441859/15.03.2019" in ins.core_issue
+        # Each appellant should have a distinct finding in key_points
+        kp_blob = " ".join(ins.key_points)
+        assert "Jalak Exports" in kp_blob
+        assert "Manoj Kumar Jain" in kp_blob
+        # Sections deduplicated & Act-attached
+        assert "Section 111(m) of Customs Act, 1962" in ins.sections_cited
+        assert "Section 112 of Customs Act, 1962" in ins.sections_cited
+        assert "Section 111" not in ins.sections_cited
+        assert ins.ratio_decidendi not in ins.key_points
+
+
+def test_regression_c_85726_2024() -> None:
+    ins = extract_with_rules(CASE_C_85726_2024, case_no="C/85726/2024")
+    _assert_no_header_or_footnote_noise(ins)
+    assert ins.disposition == "Allowed"
+    assert "Regulation 10(d) of CBLR, 2018" in ins.sections_cited
+    assert "Regulation 16(1) of CBLR, 2018" in ins.sections_cited
+    assert "Regulation 17 of CBLR, 2018" in ins.sections_cited
+    assert ins.ratio_decidendi
+    assert ins.ratio_decidendi not in ins.key_points
+
+
+def test_ratio_empty_when_order_is_pure_withdrawal() -> None:
+    withdrawal_text = """
+    DATE OF DECISION: 04.11.2024
+    DR. RACHNA GUPTA
+    Counsel submitted that the appellant has settled the matter under SVLDRS 2019.
+    Authorized Representative confirmed the same.
+    Accordingly, the appeal is dismissed as deemed withdrawn.
+    """
+    ins = extract_with_rules(withdrawal_text, case_no="ST/51442/2019")
+    assert ins.disposition == "Withdrawn"
+    assert ins.ratio_decidendi == ""

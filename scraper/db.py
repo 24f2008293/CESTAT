@@ -118,6 +118,8 @@ class Database:
                     coram TEXT NOT NULL DEFAULT '',
                     date_of_hearing TEXT NOT NULL DEFAULT '',
                     date_of_decision TEXT NOT NULL DEFAULT '',
+                    related_appeals TEXT NOT NULL DEFAULT '[]',
+                    all_appellants TEXT NOT NULL DEFAULT '[]',
                     pdf_rel_url TEXT NOT NULL DEFAULT '',
                     pdf_full_url TEXT NOT NULL UNIQUE,
                     local_pdf_path TEXT NOT NULL DEFAULT '',
@@ -225,6 +227,15 @@ class Database:
                 );
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(orders)").fetchall()
+            }
+            for col_name in ("related_appeals", "all_appellants"):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE orders ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'"
+                    )
 
     def upsert_order_metadata(
         self,
@@ -309,6 +320,8 @@ class Database:
         coram: str = "",
         date_of_hearing: str = "",
         date_of_decision: str = "",
+        related_appeals: list[str] | None = None,
+        all_appellants: list[str] | None = None,
         core_issue: str = "",
         key_points: list[str] | None = None,
         ratio_decidendi: str = "",
@@ -331,6 +344,8 @@ class Database:
                     coram = ?,
                     date_of_hearing = ?,
                     date_of_decision = ?,
+                    related_appeals = ?,
+                    all_appellants = ?,
                     core_issue = ?,
                     key_points = ?,
                     ratio_decidendi = ?,
@@ -351,6 +366,8 @@ class Database:
                     coram,
                     date_of_hearing,
                     date_of_decision,
+                    _json_dumps(related_appeals),
+                    _json_dumps(all_appellants),
                     core_issue,
                     _json_dumps(key_points),
                     ratio_decidendi,
@@ -459,6 +476,8 @@ class Database:
             "coram": row["coram"],
             "date_of_hearing": row["date_of_hearing"],
             "date_of_decision": row["date_of_decision"],
+            "related_appeals": _json_loads(row["related_appeals"]) if "related_appeals" in row.keys() else [],
+            "all_appellants": _json_loads(row["all_appellants"]) if "all_appellants" in row.keys() else [],
             "pdf_rel_url": row["pdf_rel_url"],
             "pdf_full_url": row["pdf_full_url"],
             "has_local_pdf": bool(row["local_pdf_path"] and Path(row["local_pdf_path"]).exists()),

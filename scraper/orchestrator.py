@@ -77,6 +77,8 @@ def process_single_order(
             coram=insights.coram,
             date_of_hearing=insights.date_of_hearing,
             date_of_decision=insights.date_of_decision,
+            related_appeals=insights.related_appeals,
+            all_appellants=insights.all_appellants,
             core_issue=insights.core_issue,
             key_points=insights.key_points,
             ratio_decidendi=insights.ratio_decidendi,
