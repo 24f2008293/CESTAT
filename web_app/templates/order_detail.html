@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${OG_TITLE}</title>
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="${OG_TITLE}" />
+  <meta property="og:description" content="${OG_DESC}" />
+  <meta property="og:url" content="${OG_URL}" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="${OG_TITLE}" />
+  <meta name="twitter:description" content="${OG_DESC}" />
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+      background: #f3f5fb;
+      color: #0f172a;
+      line-height: 1.55;
+    }
+    .topbar {
+      background: linear-gradient(135deg, #211863 0%, #352a8f 55%, #4639ad 100%);
+      color: #fff;
+      padding: 15px 24px;
+    }
+    .topbar-inner {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .back-link {
+      color: #fff;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 0.9rem;
+      background: rgba(255, 255, 255, 0.16);
+      padding: 7px 14px;
+      border-radius: 9px;
+    }
+    .container {
+      max-width: 1040px;
+      margin: 24px auto 48px;
+      padding: 0 18px;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 8px 24px rgba(30, 22, 89, 0.07);
+    }
+    .badges { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    .pill {
+      background: #e8ebff;
+      color: #3730a3;
+      padding: 4px 11px;
+      border-radius: 8px;
+      font-weight: 800;
+      font-size: 0.8rem;
+    }
+    .box {
+      background: #f4f6ff;
+      border: 1px solid #dfe4ff;
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin: 14px 0;
+    }
+    .label {
+      font-size: 0.74rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: #3730a3;
+      margin-bottom: 6px;
+    }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 16px 0; }
+    .btn {
+      padding: 8px 14px;
+      border-radius: 9px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      font-weight: 700;
+      font-size: 0.86rem;
+      cursor: pointer;
+      text-decoration: none;
+      color: #1e293b;
+    }
+    .btn-primary { background: #3730a3; color: #fff; border-color: #3730a3; }
+    .chip {
+      display: inline-block;
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      margin: 3px 4px 3px 0;
+    }
+    .fulltext {
+      white-space: pre-wrap;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 16px;
+      max-height: 460px;
+      overflow-y: auto;
+      font-size: 0.86rem;
+      color: #334155;
+    }
+    iframe { width: 100%; height: 640px; border: 1px solid #cbd5e1; border-radius: 12px; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <strong>CESTAT LawPoint &bull; Order Permalink</strong>
+      <a class="back-link" href="/">&larr; Back to Search Portal</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="card" id="detailCard"></div>
+  </main>
+
+  <script>
+    const order = ${ORDER_JSON};
+    const esc = (s) => String(s ?? "")
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+    const card = document.getElementById("detailCard");
+    card.innerHTML = `
+      <div class="badges">
+        <span class="pill">${esc(order.bench)}</span>
+        <strong style="font-size:1.25rem;color:#1e1b4b;">${esc(order.case_no)}</strong>
+        <span style="color:#64748b;font-weight:600;">${esc(order.order_date)}</span>
+        <span class="pill" style="background:#f1f5f9;color:#334155;">${esc(order.disposition)}</span>
+        ${order.final_order_no ? `<span class="pill" style="background:#f8fafc;color:#475569;">FO ${esc(order.final_order_no)}</span>` : ""}
+      </div>
+      <div style="font-weight:700;font-size:1rem;margin-bottom:12px;">
+        ${esc(order.appellant)} <span style="color:#64748b;font-weight:500;">vs</span> ${esc(order.respondent)}
+      </div>
+      ${order.coram ? `<div style="font-size:0.86rem;color:#475569;margin-bottom:12px;"><strong>Coram:</strong> ${esc(order.coram)}</div>` : ""}
+
+      <div class="box">
+        <div class="label">Core Legal Issue</div>
+        <div>${esc(order.core_issue || "Pending extraction")}</div>
+      </div>
+
+      <div class="label" style="color:#475569;margin-top:14px;">Important Key Points &amp; Findings</div>
+      <ul>${(order.key_points || []).map(p => `<li>${esc(p)}</li>`).join("") || "<li>No key points extracted yet.</li>"}</ul>
+
+      ${order.ratio_decidendi ? `<div class="box" style="background:#fafafa;"><div class="label" style="color:#334155;">Ratio Decidendi</div><div>${esc(order.ratio_decidendi)}</div></div>` : ""}
+
+      ${(order.sections_cited || []).length ? `<div class="label" style="color:#475569;">Sections &amp; Rules Cited</div><div>${order.sections_cited.map(s => `<span class="chip">${esc(s)}</span>`).join("")}</div>` : ""}
+      ${(order.cases_cited || []).length ? `<div class="label" style="color:#475569;margin-top:12px;">Cases Cited</div><div>${order.cases_cited.map(c => `<span class="chip">${esc(c)}</span>`).join("")}</div>` : ""}
+
+      <div class="actions">
+        <button class="btn btn-primary" type="button" onclick="navigator.clipboard.writeText(window.location.href)">Copy Share Link</button>
+        <a class="btn" href="/api/order/${order.id}/pdf?download=1">Download Official PDF</a>
+        <a class="btn" href="${esc(order.pdf_full_url)}" target="_blank" rel="noopener">Official CESTAT Link</a>
+      </div>
+
+      <details style="margin-top:14px;">
+        <summary style="cursor:pointer;font-weight:700;color:#3730a3;">Preview Official Order PDF Inline</summary>
+        <iframe src="/api/order/${order.id}/pdf" title="Official CESTAT Order PDF"></iframe>
+      </details>
+
+      ${order.full_text ? `<details style="margin-top:14px;"><summary style="cursor:pointer;font-weight:700;color:#334155;">Extracted Order Text</summary><div class="fulltext">${esc(order.full_text)}</div></details>` : ""}
+    `;
+  </script>
+</body>
+</html>
