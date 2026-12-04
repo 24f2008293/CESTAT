@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -10,6 +11,8 @@ from dataclasses import dataclass, field
 import httpx
 
 from scraper.benches import infer_appeal_type
+
+logger = logging.getLogger(__name__)
 
 ABBREVIATIONS = (
     "M/s",
@@ -275,14 +278,18 @@ def _strip_headers_and_footnotes(text: str, case_no: str = "", related_appeals: 
 
 
 def _extract_header_metadata(text: str) -> tuple[str, str, str, str]:
-    """Extract Final Order No, Coram, Date of Hearing, and Date of Decision."""
+    """Extract Final Order No (including ranges like 86679-86680/2024), Coram, and Dates."""
     head = text[:4000]
     fo_match = re.search(
-        r"FINAL\s+ORDER\s+NOs?\.?\s*[:\-]?\s*([A-Z0-9/\-\s]{4,40}?\d{4})",
+        r"FINAL\s+ORDER\s+NOs?\.?\s*[:\-]?\s*([A-Z0-9/\-\s&]+?/\s*\d{4})\b",
         head,
         re.IGNORECASE,
     )
-    final_order_no = re.sub(r"\s+", " ", fo_match.group(1)).strip() if fo_match else ""
+    final_order_no = ""
+    if fo_match:
+        raw_fo = re.sub(r"\s+", " ", fo_match.group(1)).strip()
+        raw_fo = re.sub(r"\s*([/\-])\s*", r"\1", raw_fo)
+        final_order_no = raw_fo
 
     coram = ""
     coram_match = re.search(
@@ -327,11 +334,11 @@ def _locate_body_text(text: str) -> str:
 
     # Strip leading date lines, "PER: <Judge>" lines, and standalone judge/author name lines
     leading_noise = [
-        r"^\s*\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}\s*(?:\n|$)",
-        r"^\s*(?:PER\s*:?\s*[^\n]{2,60}|ORDERSHEET)\s*(?:\n|$)",
-        r"^\s*(?:JUSTICE\s+|HON'BLE\s+|DR\.?\s+)?[A-Z][A-Z.\s]{2,45}:?\s*(?:\n|$)",
+        r"^\s*(?:DATE\s*[:\-]?\s*)?\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}\s*(?:\n|$)",
+        r"^\s*(?:PER\s*:?\s*[^\n]{2,70}|ORDERSHEET)\s*(?:\n|$)",
+        r"^\s*(?:HON'BLE\s+|JUSTICE\s+|DR\.?\s+|SHRI\s+|MS\.?\s+)*(?:[A-Z][A-Z.\s]{2,45}):?\s*(?:\n|$)",
     ]
-    for _ in range(5):
+    for _ in range(6):
         changed = False
         for pat in leading_noise:
             new_body = re.sub(pat, "", body, count=1, flags=re.IGNORECASE)
@@ -341,9 +348,9 @@ def _locate_body_text(text: str) -> str:
         if not changed:
             break
 
-    # Strip inline leading "05/11/2024 PER: C J MATHEW " if reflowed on same line
+    # Strip inline leading "05/11/2024 PER: C. J. MATHEW " if reflowed on same line
     body = re.sub(
-        r"^(?:\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}\s+)?PER\s*:\s*(?:(?:JUSTICE|DR\.?|MR\.?|MS\.?)\s+)?(?:[A-Z]\.?\s+){0,3}[A-Z]{2,}(?:\s+[A-Z]{2,})*\s+",
+        r"^(?:\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}\s+)?PER\s*:\s*(?:(?:JUSTICE|DR\.?|MR\.?|MS\.?)\s+)?(?:[A-Z]\.?\s*){0,4}[A-Z]{2,}(?:\s+[A-Z]{2,})*:?\s+",
         "",
         body.lstrip(),
         flags=re.IGNORECASE,
@@ -439,53 +446,73 @@ def _is_operative_sentence(sentence: str) -> bool:
     )
 
 
-def _classify_disposition(body_text: str, sentences: list[str]) -> str:
-    """Classify disposition by reading the operative paragraph(s) at the end of the order."""
-    operative_parts = sentences[-3:] if len(sentences) >= 3 else sentences
-    operative = re.sub(r"\s+", " ", " ".join(operative_parts)).lower()
-    tail_fallback = re.sub(r"\s+", " ", body_text[-1600:]).lower()
+def _strip_quoted_blocks(text: str) -> str:
+    """Remove quoted precedent passages so disposition inside quotes is ignored."""
+    cleaned = re.sub(r'"[^"]*"', " ", text)
+    cleaned = re.sub(r"\u201c[^\u201d]*\u201d", " ", cleaned)
+    cleaned = re.sub(r"'[^']{18,}'", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
-    for zone in (operative, tail_fallback):
-        if not zone:
-            continue
-        if re.search(
-            r"\b(?:appeal[s]?\s+(?:is|are|stands?|stand)[,\s]+(?:accordingly[,\s]+)?(?:partly\s+allowed|allowed\s+in\s+part|partially\s+allowed)|"
-            r"partly\s+allowed|allowed\s+in\s+part)\b",
-            zone,
-        ):
-            return "Partly Allowed"
-        if re.search(
-            r"\bdismissed\s+as\s+(?:deemed\s+)?withdraw(?:n|al)\b|"
-            r"\bappeal[s]?\s+(?:is|are)[,\s]+(?:accordingly[,\s]+)?withdrawn\b|"
-            r"\bpermitted\s+to\s+be\s+withdrawn\b",
-            zone,
-        ):
-            return "Withdrawn"
-        if re.search(
-            r"\bby\s+way\s+of\s+remand\b|"
-            r"\bmatter\s+is\s+remanded\b|"
-            r"\bremand(?:ed)?\s+(?:back|the\s+matter|to\s+the|for\s+(?:fresh|de\s*novo|re-?adjudication|adjudicating))",
-            zone,
-        ):
-            return "Remanded"
-        if re.search(
-            r"\bappeal[s]?\s+(?:is|are|stands?|stand)[,\s]+(?:accordingly[,\s]+)?dismissed\b|"
-            r"\b(?:we|to)\s+dismiss\s+the\s+appeal[s]?\b|"
-            r"\bdismiss\s+the\s+appeal[s]?\b",
-            zone,
-        ):
-            return "Dismissed"
-        if re.search(
-            r"\bappeal[s]?\s+(?:is|are|stands?|stand)[,\s]+(?:accordingly[,\s]+)?allowed\b|"
-            r"\b(?:we|to)\s+allow\s+the\s+appeal[s]?\b|"
-            r"\ballow\s+the\s+appeal[s]?\b|"
-            r"\bappeal[s]?\s+succeed[s]?\b",
-            zone,
-        ):
-            return "Allowed"
-        if re.search(r"\bdisposed\s+of\b", zone):
-            return "Disposed"
-    return "Disposed"
+
+def _extract_final_operative_paragraph(body_text: str) -> str:
+    """Return ONLY the final operative paragraph before pronouncement/signature blocks."""
+    if not body_text or not body_text.strip():
+        return ""
+    para_text = re.sub(r"\n(?=(?:\d{1,3}(?:\.\d{1,2})?\.|[a-z]\))\s+[A-Z])", "\n\n", body_text.strip())
+    paragraphs = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n+", para_text) if p.strip()]
+    if not paragraphs:
+        return ""
+    return paragraphs[-1]
+
+
+def _classify_disposition(body_text: str, sentences: list[str] | None = None) -> str:
+    """Classify disposition from ONLY the final operative paragraph, ignoring quoted cases."""
+    final_para = _extract_final_operative_paragraph(body_text)
+    if not final_para:
+        return "Unknown"
+
+    zone = _strip_quoted_blocks(final_para).lower()
+    if not zone:
+        return "Unknown"
+
+    if re.search(
+        r"\b(?:appeal[s]?\s+(?:is|are|stands?|stand)[,\s]+(?:(?:accordingly|therefore)[,\s]+)?(?:partly\s+allowed|allowed\s+in\s+part|partially\s+allowed)|"
+        r"partly\s+allowed|allowed\s+in\s+part)\b",
+        zone,
+    ):
+        return "Partly Allowed"
+    if re.search(
+        r"\bdismissed\s+as\s+(?:deemed\s+)?withdraw(?:n|al)\b|"
+        r"\bappeal[s]?\s+(?:is|are)[,\s]+(?:(?:accordingly|therefore)[,\s]+)?withdrawn\b|"
+        r"\bpermitted\s+to\s+be\s+withdrawn\b",
+        zone,
+    ):
+        return "Withdrawn"
+    if re.search(
+        r"\bby\s+way\s+of\s+remand\b|"
+        r"\bmatter\s+is\s+remanded\b|"
+        r"\bremand(?:ed)?\s+(?:back|the\s+matter|to\s+the|for\s+(?:fresh|de\s*novo|re-?adjudication|adjudicating))",
+        zone,
+    ):
+        return "Remanded"
+    if re.search(
+        r"\bappeal[s]?\s+(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+dismissed\b|"
+        r"\b(?:we|to)\s+dismiss\s+the\s+appeal[s]?\b|"
+        r"\bdismiss\s+the\s+appeal[s]?\b",
+        zone,
+    ):
+        return "Dismissed"
+    if re.search(
+        r"\bappeal[s]?\s+(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+allowed\b|"
+        r"\b(?:we|to)\s+allow\s+the\s+appeal[s]?\b|"
+        r"\ballow\s+the\s+appeal[s]?\b|"
+        r"\bappeal[s]?\s+succeed[s]?\b",
+        zone,
+    ):
+        return "Allowed"
+    if re.search(r"\bdisposed\s+off?\b", zone):
+        return "Disposed"
+    return "Unknown"
 
 
 def _detect_governing_statutes(text: str, case_no: str = "") -> tuple[str, str, str]:
@@ -563,7 +590,8 @@ def _extract_sections_cited(text: str, case_no: str = "") -> list[str]:
         r"Customs\s+Brokers\s+Licensing\s+Regulations(?:\s*\(CBLR\))?(?:,\s*|\s+)?\d{0,4}|"
         r"CBLR(?:,\s*|\s+)?\d{0,4}|"
         r"2018\s+Regulations|"
-        r"Customs\s+House\s+Agents\s+Licensing\s+Regulations(?:,\s*|\s+)?\d{0,4}|CHALR|"
+        r"Customs\s+House\s+Agents\s+Licensing\s+Regulations(?:\s*\(CHALR\))?(?:,\s*|\s+)?\d{0,4}|CHALR|"
+        r"[A-Z][A-Za-z\s(),\-]{3,65}?Regulations(?:,\s*|\s+)\d{4}|"
         r"Customs\s+Valuation\s*\([^)]+\)\s*Rules(?:,\s*|\s+)?\d{0,4}|"
         r"Customs\s+Valuation\s+Rules(?:,\s*|\s+)?\d{0,4}|"
         r"Cenvat\s+Credit\s+Rules(?:,\s*|\s+)?\d{0,4}|"
@@ -700,11 +728,8 @@ def _extract_core_issue(sentences: list[str], related_appeals: list[str], all_ap
         if re.match(r"^(?:[ivx]+\)|\([ivx]+\))\s+", sent, re.IGNORECASE):
             continue
         if any(re.search(p, sent, re.IGNORECASE) for p in issue_patterns):
-            if 35 <= len(sent) <= 440:
+            if len(sent) >= 35:
                 chosen = sent
-                break
-            if len(sent) > 440:
-                chosen = sent[:410].rsplit(" ", 1)[0].rstrip(",;:") + "."
                 break
 
     if not chosen:
@@ -712,7 +737,7 @@ def _extract_core_issue(sentences: list[str], related_appeals: list[str], all_ap
             if re.match(r"^(?:[ivx]+\)|\([ivx]+\))\s+", sent, re.IGNORECASE):
                 continue
             if len(sent) >= 40 and not _is_operative_sentence(sent):
-                chosen = sent if len(sent) <= 400 else sent[:380].rsplit(" ", 1)[0].rstrip(",;:") + "."
+                chosen = sent
                 break
 
     if not chosen:
@@ -821,8 +846,22 @@ def _score_ratio_sentence(sentence: str) -> int:
             score += 4
 
     # Penalize pure procedural/concession facts
-    if any(w in s for w in ("withdrawn", "monetary limit", "conceded", "cross appeal", "fairly agreed", "authorised representative", "authorized representative")):
-        score -= 6
+    if any(
+        w in s
+        for w in (
+            "withdrawn",
+            "monetary limit",
+            "conceded",
+            "cross appeal",
+            "fairly agreed",
+            "authorised representative",
+            "authorized representative",
+            "departmental representative",
+            "counsel submitted",
+            "for order, see",
+        )
+    ):
+        score -= 10
     return score
 
 
@@ -1052,7 +1091,16 @@ def extract_with_gemini(text: str, case_no: str = "", api_key: str | None = None
             cases_cited=[str(x).strip() for x in (parsed.get("cases_cited") or rule_baseline.cases_cited) if str(x).strip()][:8],
             extractor_used="gemini-2.5-flash",
         )
-    except Exception:
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Gemini extraction HTTP %s for %s: %s",
+            exc.response.status_code,
+            case_no,
+            exc.response.text[:300],
+        )
+        return None
+    except Exception as exc:
+        logger.warning("Gemini extraction failed for %s: %s", case_no, exc)
         return None
 
 

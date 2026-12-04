@@ -104,6 +104,7 @@ def ingest_records_concurrently(
     workers: int = 5,
     pdf_dir: Path = DEFAULT_PDF_DIR,
     use_gemini: bool = True,
+    max_retries: int = 3,
 ) -> tuple[int, int]:
     """Upsert metadata rows and optionally extract PDFs in a thread pool."""
     pending_tasks: list[tuple[int, OrderRecord]] = []
@@ -118,6 +119,7 @@ def ingest_records_concurrently(
             order_date_iso=rec.order_date_iso,
             pdf_rel_url=rec.pdf_rel_url,
             pdf_full_url=rec.pdf_full_url,
+            max_retries=max_retries,
         )
         if not metadata_only and needs_extraction:
             pending_tasks.append((order_id, rec))
@@ -163,9 +165,13 @@ def run_orchestrator(
     newest_first: bool = True,
     limit: int | None = None,
     resume: bool = True,
+    max_retries: int = 3,
+    client: CestatClient | None = None,
 ) -> dict[str, int]:
     """Run resumable chunked scraping across benches and date slices."""
-    client = CestatClient()
+    owns_client = client is None
+    if client is None:
+        client = CestatClient()
     mode = "metadata" if metadata_only else "full"
     chunks = list(iter_date_chunks(from_date, to_date, chunk_days=chunk_days))
     if newest_first:
@@ -182,9 +188,12 @@ def run_orchestrator(
                     continue
                 try:
                     records = client.fetch_orders(bench_name, c_from, c_to)
+                    truncated = False
                     if limit is not None and limit > 0:
                         remaining = max(0, limit - total_found)
-                        records = records[:remaining]
+                        if len(records) > remaining:
+                            records = records[:remaining]
+                            truncated = True
                     found, processed = ingest_records_concurrently(
                         db=db,
                         client=client,
@@ -192,21 +201,23 @@ def run_orchestrator(
                         metadata_only=metadata_only,
                         keep_pdf=keep_pdf,
                         workers=workers,
+                        max_retries=max_retries,
                     )
                     total_found += found
                     total_processed += processed
+                    chunk_status = "partial" if truncated else "completed"
                     db.record_scrape_job(
                         bench=bench_name,
                         from_date=c_from,
                         to_date=c_to,
                         mode=mode,
-                        status="completed",
+                        status=chunk_status,
                         orders_found=found,
                         orders_processed=processed,
                     )
                     print(
                         f"[{bench_name}] {c_from} -> {c_to}: "
-                        f"found={found}, extracted={processed}"
+                        f"found={found}, extracted={processed}, status={chunk_status}"
                     )
                     if limit is not None and total_found >= limit:
                         return {"found": total_found, "processed": total_processed}
@@ -221,7 +232,8 @@ def run_orchestrator(
                     )
                     print(f"[{bench_name}] {c_from} -> {c_to}: ERROR {exc}")
     finally:
-        client.close()
+        if owns_client:
+            client.close()
 
     return {"found": total_found, "processed": total_processed}
 
@@ -233,12 +245,21 @@ def process_pending_queue(
     limit: int = 200,
     workers: int = 5,
     keep_pdf: bool = False,
+    max_retries: int = 3,
+    client: CestatClient | None = None,
 ) -> int:
-    """Tier-2 worker: extract PDFs and key points for already-indexed metadata_only orders."""
-    pending = db.get_pending_orders(limit=limit, benches=benches, newest_first=True)
+    """Tier-2 worker: extract PDFs and key points for already-indexed metadata_only/failed orders."""
+    pending = db.get_pending_orders(
+        limit=limit,
+        benches=benches,
+        newest_first=True,
+        max_retries=max_retries,
+    )
     if not pending:
         return 0
-    client = CestatClient()
+    owns_client = client is None
+    if client is None:
+        client = CestatClient()
     processed = 0
     try:
         with ThreadPoolExecutor(max_workers=max(1, min(workers, 12))) as pool:
@@ -259,8 +280,52 @@ def process_pending_queue(
                 if fut.result():
                     processed += 1
     finally:
-        client.close()
+        if owns_client:
+            client.close()
     return processed
+
+
+def reextract_stored_orders(
+    *,
+    db: Database,
+    benches: list[str] | None = None,
+    limit: int | None = None,
+    use_gemini: bool = True,
+) -> int:
+    """Re-run key-point extraction using stored full_text without downloading PDFs."""
+    orders = db.get_orders_for_reextract(limit=limit, benches=benches)
+    updated = 0
+    for order in orders:
+        insights = extract_key_points(
+            order["full_text"],
+            case_no=order["case_no"],
+            use_gemini=use_gemini,
+        )
+        prior_method = order.get("extraction_method") or ""
+        parser_suffix = prior_method.split("+", 1)[1] if "+" in prior_method else "pymupdf"
+        db.update_order_extraction(
+            order["id"],
+            local_pdf_path=order.get("local_pdf_path", ""),
+            pdf_size_bytes=order.get("pdf_size_bytes", 0),
+            page_count=order.get("page_count", 0),
+            extraction_method=f"{insights.extractor_used}+{parser_suffix}",
+            final_order_no=insights.final_order_no,
+            coram=insights.coram,
+            date_of_hearing=insights.date_of_hearing,
+            date_of_decision=insights.date_of_decision,
+            related_appeals=insights.related_appeals,
+            all_appellants=insights.all_appellants,
+            core_issue=insights.core_issue,
+            key_points=insights.key_points,
+            ratio_decidendi=insights.ratio_decidendi,
+            disposition=insights.disposition,
+            sections_cited=insights.sections_cited,
+            cases_cited=insights.cases_cited,
+            full_text=order["full_text"],
+            status="processed",
+        )
+        updated += 1
+    return updated
 
 
 def main() -> None:
@@ -302,11 +367,34 @@ def main() -> None:
     )
     parser.add_argument("--limit", type=int, default=0, help="Stop after N orders found")
     parser.add_argument("--no-resume", action="store_true", help="Re-query completed chunks")
+    parser.add_argument(
+        "--reextract",
+        action="store_true",
+        help="Re-extract key points from stored full_text in DB without fetching PDFs",
+    )
+    parser.add_argument("--no-gemini", action="store_true", help="Force rule-based extraction")
+    parser.add_argument(
+        "--max-order-retries",
+        type=int,
+        default=3,
+        help="Maximum retry attempts for failed orders",
+    )
     parser.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="SQLite DB path")
 
     args = parser.parse_args()
     db = Database(args.db_path)
     keep_pdf = bool(args.keep_pdf and not args.no_keep_pdf)
+
+    if args.reextract:
+        benches_norm = [normalize_bench(b)[0] for b in args.benches] if args.benches else None
+        updated = reextract_stored_orders(
+            db=db,
+            benches=benches_norm,
+            limit=args.limit or None,
+            use_gemini=not args.no_gemini,
+        )
+        print(f"Re-extracted {updated} orders from stored full_text.")
+        return
 
     if args.process_pending > 0:
         benches_norm = [normalize_bench(b)[0] for b in args.benches] if args.benches else None
@@ -316,6 +404,7 @@ def main() -> None:
             limit=args.process_pending,
             workers=args.workers,
             keep_pdf=keep_pdf,
+            max_retries=args.max_order_retries,
         )
         print(f"Processed {done} pending orders.")
         return
@@ -331,6 +420,7 @@ def main() -> None:
         keep_pdf=keep_pdf,
         limit=args.limit or None,
         resume=not args.no_resume,
+        max_retries=args.max_order_retries,
     )
     print(f"Orchestration finished: {summary}")
 

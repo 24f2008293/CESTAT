@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
 
-from extractor.key_points_extractor import extract_with_rules
+import httpx
+
+from extractor.key_points_extractor import extract_with_gemini, extract_with_rules
 
 
 CASE_C_51996_2024 = """
@@ -237,3 +240,73 @@ def test_ratio_empty_when_order_is_pure_withdrawal() -> None:
     ins = extract_with_rules(withdrawal_text, case_no="ST/51442/2019")
     assert ins.disposition == "Withdrawn"
     assert ins.ratio_decidendi == ""
+
+
+def test_disposition_final_operative_paragraph_only_and_unknown_default() -> None:
+    quoted_earlier_text = """
+    DATE OF DECISION: 04.11.2024
+    1. In an earlier precedent, the Tribunal had held: "Hence, the appeal is dismissed."
+    2. Another cited decision also observed that the appeal is allowed in those facts.
+    3. We have examined the submissions and the statutory provisions on record.
+    4. Accordingly, the appeal is, therefore, dismissed.
+    """
+    assert extract_with_rules(quoted_earlier_text, case_no="C/100/2024").disposition == "Dismissed"
+
+    quoted_in_final_para = """
+    DATE OF DECISION: 04.11.2024
+    5. Relying on ABC Ltd. ("the appeal is dismissed"), the appeal is, accordingly, allowed.
+    """
+    assert extract_with_rules(quoted_in_final_para, case_no="C/101/2024").disposition == "Allowed"
+
+    no_operative_disposal = """
+    DATE OF DECISION: 04.11.2024
+    1. The matter was heard at length and documents were placed on record.
+    2. Written submissions are taken on record for further consideration.
+    """
+    assert extract_with_rules(no_operative_disposal, case_no="C/102/2024").disposition == "Unknown"
+
+
+def test_core_issue_is_not_clipped_mid_sentence() -> None:
+    long_issue = (
+        "The short issue that arises for consideration in this appeal is whether the appellant "
+        "is entitled to Cenvat credit of service tax paid on outward Goods Transport Agency services "
+        "availed for transportation of finished excisable goods from the factory gate to the buyer's "
+        "premises on Free on Road destination basis where the ownership of goods, risk of loss or damage "
+        "during transit, and freight charges formed an integral part of the assessable transaction value "
+        "under Section 4 of the Central Excise Act, 1944 and Rule 2(l) of the Cenvat Credit Rules, 2004."
+    )
+    text = f"DATE OF DECISION: 04.11.2024\n1. {long_issue}\n2. The appeal is allowed."
+    ins = extract_with_rules(text, case_no="E/52718/2019")
+    assert ins.core_issue == long_issue
+    assert ins.core_issue.endswith("Cenvat Credit Rules, 2004.")
+
+
+def test_final_order_no_captures_ranges() -> None:
+    text = """
+    FINAL ORDER NO: 86679-86680/2024
+    DATE OF DECISION: 05/11/2024
+    PER: C J MATHEW
+    1. The appeals are allowed by way of remand.
+    """
+    ins = extract_with_rules(text, case_no="C/85142/2024")
+    assert ins.final_order_no == "86679-86680/2024"
+
+    text_prefixed = """
+    FINAL ORDER NOs. A/86679 - 86680 / 2024
+    DATE OF DECISION: 05/11/2024
+    1. The appeals are allowed.
+    """
+    ins2 = extract_with_rules(text_prefixed, case_no="C/85142/2024")
+    assert ins2.final_order_no == "A/86679-86680/2024"
+
+
+def test_gemini_failure_is_logged(monkeypatch, caplog) -> None:
+    def _boom(*args, **kwargs):
+        raise httpx.ConnectError("simulated network outage")
+
+    monkeypatch.setattr(httpx, "post", _boom)
+    with caplog.at_level(logging.WARNING):
+        res = extract_with_gemini("1. The appeal is allowed.", case_no="C/999/2024", api_key="fake-key")
+    assert res is None
+    assert any("Gemini extraction failed" in rec.message for rec in caplog.records)
+

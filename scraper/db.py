@@ -134,6 +134,7 @@ class Database:
                     cases_cited TEXT NOT NULL DEFAULT '[]',
                     full_text TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'metadata_only',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -236,6 +237,10 @@ class Database:
                     conn.execute(
                         f"ALTER TABLE orders ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'"
                     )
+            if "retry_count" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+                )
 
     def upsert_order_metadata(
         self,
@@ -249,13 +254,14 @@ class Database:
         order_date_iso: str,
         pdf_rel_url: str,
         pdf_full_url: str,
+        max_retries: int = 3,
     ) -> tuple[int, bool]:
         """Insert or update metadata for an order. Returns (order_id, needs_extraction)."""
         now = _utc_now()
         appeal_type = infer_appeal_type(case_no)
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT id, status FROM orders WHERE pdf_full_url = ?",
+                "SELECT id, status, retry_count FROM orders WHERE pdf_full_url = ?",
                 (pdf_full_url,),
             ).fetchone()
             if existing:
@@ -281,7 +287,9 @@ class Database:
                         existing["id"],
                     ),
                 )
-                return int(existing["id"]), existing["status"] != "processed"
+                retries = int(existing["retry_count"] or 0)
+                needs = existing["status"] != "processed" and retries < max_retries
+                return int(existing["id"]), needs
 
             cur = conn.execute(
                 """
@@ -354,6 +362,7 @@ class Database:
                     cases_cited = ?,
                     full_text = ?,
                     status = ?,
+                    retry_count = 0,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -381,12 +390,24 @@ class Database:
                 ),
             )
 
-    def mark_order_failed(self, order_id: int, reason: str) -> None:
+    def mark_order_failed(self, order_id: int, reason: str) -> int:
         with self.connect() as conn:
             conn.execute(
-                "UPDATE orders SET status = 'failed', extraction_method = ?, updated_at = ? WHERE id = ?",
+                """
+                UPDATE orders
+                SET status = 'failed',
+                    extraction_method = ?,
+                    retry_count = retry_count + 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
                 (reason[:120], _utc_now(), order_id),
             )
+            row = conn.execute(
+                "SELECT retry_count FROM orders WHERE id = ?",
+                (order_id,),
+            ).fetchone()
+            return int(row["retry_count"]) if row else 0
 
     def get_pending_orders(
         self,
@@ -394,17 +415,18 @@ class Database:
         limit: int = 100,
         benches: list[str] | None = None,
         newest_first: bool = True,
+        max_retries: int = 3,
     ) -> list[dict[str, Any]]:
         order_dir = "DESC" if newest_first else "ASC"
-        params: list[Any] = []
-        where = ["status != 'processed'"]
+        params: list[Any] = [max_retries]
+        where = ["status != 'processed'", "retry_count < ?"]
         if benches:
             placeholders = ",".join("?" for _ in benches)
             where.append(f"bench IN ({placeholders})")
             params.extend(benches)
         params.append(limit)
         sql = f"""
-            SELECT id, bench, bench_id, case_no, order_date, order_date_iso, pdf_full_url
+            SELECT id, bench, bench_id, case_no, order_date, order_date_iso, pdf_full_url, retry_count
             FROM orders
             WHERE {' AND '.join(where)}
             ORDER BY order_date_iso {order_dir}, id {order_dir}
@@ -413,6 +435,33 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
+
+    def get_orders_for_reextract(
+        self,
+        *,
+        limit: int | None = None,
+        benches: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        params: list[Any] = []
+        where = ["full_text != ''"]
+        if benches:
+            placeholders = ",".join("?" for _ in benches)
+            where.append(f"bench IN ({placeholders})")
+            params.extend(benches)
+        limit_sql = ""
+        if limit is not None and limit > 0:
+            limit_sql = "LIMIT ?"
+            params.append(limit)
+        sql = f"""
+            SELECT *
+            FROM orders
+            WHERE {' AND '.join(where)}
+            ORDER BY order_date_iso DESC, id DESC
+            {limit_sql}
+        """
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._serialize_order(r, include_full_text=True) for r in rows]
 
     def is_job_completed(self, bench: str, from_date: str, to_date: str, mode: str) -> bool:
         with self.connect() as conn:
