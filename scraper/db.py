@@ -120,6 +120,8 @@ class Database:
                     date_of_decision TEXT NOT NULL DEFAULT '',
                     related_appeals TEXT NOT NULL DEFAULT '[]',
                     all_appellants TEXT NOT NULL DEFAULT '[]',
+                    is_cover_order INTEGER NOT NULL DEFAULT 0,
+                    lead_case_no TEXT NOT NULL DEFAULT '',
                     pdf_rel_url TEXT NOT NULL DEFAULT '',
                     pdf_full_url TEXT NOT NULL UNIQUE,
                     local_pdf_path TEXT NOT NULL DEFAULT '',
@@ -241,6 +243,14 @@ class Database:
                 conn.execute(
                     "ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
                 )
+            if "is_cover_order" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE orders ADD COLUMN is_cover_order INTEGER NOT NULL DEFAULT 0"
+                )
+            if "lead_case_no" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE orders ADD COLUMN lead_case_no TEXT NOT NULL DEFAULT ''"
+                )
 
     def upsert_order_metadata(
         self,
@@ -330,6 +340,8 @@ class Database:
         date_of_decision: str = "",
         related_appeals: list[str] | None = None,
         all_appellants: list[str] | None = None,
+        is_cover_order: bool = False,
+        lead_case_no: str = "",
         core_issue: str = "",
         key_points: list[str] | None = None,
         ratio_decidendi: str = "",
@@ -354,6 +366,8 @@ class Database:
                     date_of_decision = ?,
                     related_appeals = ?,
                     all_appellants = ?,
+                    is_cover_order = ?,
+                    lead_case_no = ?,
                     core_issue = ?,
                     key_points = ?,
                     ratio_decidendi = ?,
@@ -377,6 +391,8 @@ class Database:
                     date_of_decision,
                     _json_dumps(related_appeals),
                     _json_dumps(all_appellants),
+                    1 if is_cover_order else 0,
+                    lead_case_no,
                     core_issue,
                     _json_dumps(key_points),
                     ratio_decidendi,
@@ -463,6 +479,49 @@ class Database:
             rows = conn.execute(sql, params).fetchall()
             return [self._serialize_order(r, include_full_text=True) for r in rows]
 
+    def link_cover_orders(self) -> int:
+        """Link cover orders ('For order, see ...') to their lead order in the DB and copy issue/ratio."""
+        updated = 0
+        with self.connect() as conn:
+            cover_rows = conn.execute(
+                """
+                SELECT id, lead_case_no, core_issue, ratio_decidendi, key_points, sections_cited
+                FROM orders
+                WHERE is_cover_order = 1 AND lead_case_no != ''
+                """
+            ).fetchall()
+            for cov in cover_rows:
+                lead = conn.execute(
+                    """
+                    SELECT core_issue, ratio_decidendi, key_points, sections_cited
+                    FROM orders
+                    WHERE case_no = ? AND is_cover_order = 0
+                    ORDER BY order_date_iso DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (cov["lead_case_no"],),
+                ).fetchone()
+                if not lead:
+                    continue
+                new_issue = (
+                    f"[Cover Order -> Lead: {cov['lead_case_no']}] {lead['core_issue']}"
+                    if lead["core_issue"]
+                    else cov["core_issue"]
+                )
+                new_ratio = lead["ratio_decidendi"] or cov["ratio_decidendi"]
+                new_kps = lead["key_points"] if lead["key_points"] not in ("", "[]") else cov["key_points"]
+                new_secs = lead["sections_cited"] if lead["sections_cited"] not in ("", "[]") else cov["sections_cited"]
+                conn.execute(
+                    """
+                    UPDATE orders
+                    SET core_issue = ?, ratio_decidendi = ?, key_points = ?, sections_cited = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_issue, new_ratio, new_kps, new_secs, _utc_now(), cov["id"]),
+                )
+                updated += 1
+        return updated
+
     def is_job_completed(self, bench: str, from_date: str, to_date: str, mode: str) -> bool:
         with self.connect() as conn:
             row = conn.execute(
@@ -527,6 +586,8 @@ class Database:
             "date_of_decision": row["date_of_decision"],
             "related_appeals": _json_loads(row["related_appeals"]) if "related_appeals" in row.keys() else [],
             "all_appellants": _json_loads(row["all_appellants"]) if "all_appellants" in row.keys() else [],
+            "is_cover_order": bool(row["is_cover_order"]) if "is_cover_order" in row.keys() else False,
+            "lead_case_no": row["lead_case_no"] if "lead_case_no" in row.keys() else "",
             "pdf_rel_url": row["pdf_rel_url"],
             "pdf_full_url": row["pdf_full_url"],
             "has_local_pdf": bool(row["local_pdf_path"] and Path(row["local_pdf_path"]).exists()),

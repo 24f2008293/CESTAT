@@ -408,3 +408,127 @@ def test_numbered_misc_application_paragraph_does_not_override_appeal_allowed() 
     ins = extract_with_rules(text, case_no="C/401/2024")
     assert ins.disposition == "Allowed"
 
+
+def test_cover_order_allowed_and_allow_all_the_appeals() -> None:
+    cover_allowed = """
+    DATE OF DECISION: 27.06.2022
+    ORDER
+    ANIL CHOUDHARY:
+    The appeal is allowed. For order, see order of date in Excise Appeal No. 50931 of 2020.
+    (C. J. Mathew)
+    (Anil Choudhary)
+    Member (Technical)
+    Member (Judicial)
+    Pant
+    """
+    ins1 = extract_with_rules(cover_allowed, case_no="E/50933/2020")
+    assert ins1.disposition == "Allowed"
+    assert ins1.is_cover_order is True
+    assert ins1.lead_case_no == "E/50931/2020"
+
+    allow_all = """
+    DATE OF DECISION: 27.06.2022
+    34. In view of our observation and findings, we do not find any justification to sustain the demands raised in the impugned order. We, therefore, set aside the impugned order and allow all the appeals filed by the appellants with consequential relief, if any.
+    (Pronounced on 27.06.2022).
+    (C. J. Mathew)
+    Member (Technical)
+    """
+    ins2 = extract_with_rules(allow_all, case_no="E/50931/2020")
+    assert ins2.disposition == "Allowed"
+
+
+def test_cover_order_allowed_by_way_of_remand() -> None:
+    text = """
+    DATE OF DECISION: 27 March, 2024
+    The Appeal is allowed by way of remand. For order, see order of date in Service Tax Appeal No.70376 of 2020.
+    Sd/-
+    (SANJIV SRIVASTAVA)
+    MEMBER (TECHNICAL)
+    akp
+    HON'BLE MR. SANJIV SRIVASTAVA, MEMBER (TECHNICAL)
+    """
+    ins = extract_with_rules(text, case_no="ST/70380/2020")
+    assert ins.disposition == "Remanded"
+    assert ins.is_cover_order is True
+    assert ins.lead_case_no == "ST/70376/2020"
+
+
+def test_disposed_off_does_not_hide_partial_allowance_modification_or_remand() -> None:
+    mod_text = """
+    DATE OF DECISION: 28.03.2024
+    15. Having regards to the discussions, the impugned order is upheld including the denial of the claim for exemption from duty but with the modification that the demand is limited to the normal period along with applicable interest. The fine and penalty imposed are set aside. The appeal is disposed off accordingly.
+    (Pronounced in open court on 28.3.2024)
+    """
+    assert extract_with_rules(mod_text, case_no="C/40483/2023").disposition == "Partly Allowed"
+
+    remand_text = """
+    DATE OF DECISION: 28.03.2024
+    8. Having regard to the facts as discussed above while allowing the remand, the invocation of the extended period and the imposition of penalty in the impugned order is set aside. The appeal is disposed off accordingly.
+    (Order pronounced in open court on 28.03.2024)
+    """
+    assert extract_with_rules(remand_text, case_no="ST/40159/2023").disposition == "Remanded"
+
+
+def test_dismissal_for_non_prosecution_with_restoration_liberty() -> None:
+    text = """
+    DATE OF DECISION: 30.04.2024
+    1. Accordingly, the appeals are dismissed for non-prosecution in terms of Rule 20 of CESTAT procedure Rules, 1982.
+    2. Appellant are at liberty to approach this Tribunal if they wish to pursue the appeals by filing an application for restoration of appeals.
+    (Dictated and pronounced in the open court)
+    """
+    assert extract_with_rules(text, case_no="C/10911/2021").disposition == "Dismissed"
+
+
+def test_cover_order_links_and_copies_lead_issue_and_ratio(tmp_path) -> None:
+    from scraper.db import Database
+
+    db = Database(tmp_path / "cover.db")
+    lead_id, _ = db.upsert_order_metadata(
+        bench="DELHI",
+        bench_id="107079",
+        case_no="E/50931/2020",
+        appellant="LEAD CO",
+        respondent="COMMISSIONER",
+        order_date="27/06/2022",
+        order_date_iso="2022-06-27",
+        pdf_rel_url="./weborders/file/delhi/1",
+        pdf_full_url="https://cestat.gov.in/weborders/file/delhi/1",
+    )
+    db.update_order_extraction(
+        lead_id,
+        core_issue="Whether clandestine removal demand is sustainable without corroborative evidence.",
+        ratio_decidendi="Clandestine removal cannot be sustained solely on uncorroborated third-party records.",
+        disposition="Allowed",
+        status="processed",
+    )
+
+    cov_id, _ = db.upsert_order_metadata(
+        bench="DELHI",
+        bench_id="107079",
+        case_no="E/50933/2020",
+        appellant="COVER CO",
+        respondent="COMMISSIONER",
+        order_date="27/06/2022",
+        order_date_iso="2022-06-27",
+        pdf_rel_url="./weborders/file/delhi/2",
+        pdf_full_url="https://cestat.gov.in/weborders/file/delhi/2",
+    )
+    db.update_order_extraction(
+        cov_id,
+        core_issue="For order, see order of date in Excise Appeal No. 50931 of 2020.",
+        ratio_decidendi="",
+        disposition="Allowed",
+        is_cover_order=True,
+        lead_case_no="E/50931/2020",
+        status="processed",
+    )
+
+    linked = db.link_cover_orders()
+    assert linked == 1
+    cov = db.get_order_by_id(cov_id)
+    assert cov is not None
+    assert cov["is_cover_order"] is True
+    assert cov["lead_case_no"] == "E/50931/2020"
+    assert "clandestine removal" in cov["core_issue"].lower()
+    assert "uncorroborated third-party records" in cov["ratio_decidendi"].lower()
+

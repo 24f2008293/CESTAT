@@ -79,6 +79,8 @@ def process_single_order(
             date_of_decision=insights.date_of_decision,
             related_appeals=insights.related_appeals,
             all_appellants=insights.all_appellants,
+            is_cover_order=insights.is_cover_order,
+            lead_case_no=insights.lead_case_no,
             core_issue=insights.core_issue,
             key_points=insights.key_points,
             ratio_decidendi=insights.ratio_decidendi,
@@ -149,6 +151,7 @@ def ingest_records_concurrently(
             if fut.result():
                 processed += 1
 
+    db.link_cover_orders()
     return len(records), processed
 
 
@@ -282,6 +285,7 @@ def process_pending_queue(
     finally:
         if owns_client:
             client.close()
+    db.link_cover_orders()
     return processed
 
 
@@ -315,6 +319,8 @@ def reextract_stored_orders(
             date_of_decision=insights.date_of_decision,
             related_appeals=insights.related_appeals,
             all_appellants=insights.all_appellants,
+            is_cover_order=insights.is_cover_order,
+            lead_case_no=insights.lead_case_no,
             core_issue=insights.core_issue,
             key_points=insights.key_points,
             ratio_decidendi=insights.ratio_decidendi,
@@ -325,6 +331,7 @@ def reextract_stored_orders(
             status="processed",
         )
         updated += 1
+    db.link_cover_orders()
     return updated
 
 

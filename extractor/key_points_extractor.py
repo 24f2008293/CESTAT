@@ -112,6 +112,8 @@ class ExtractedOrderInsights:
     related_appeals: list[str] = field(default_factory=list)
     all_appellants: list[str] = field(default_factory=list)
     appeal_appellant_pairs: list[tuple[str, str]] = field(default_factory=list)
+    is_cover_order: bool = False
+    lead_case_no: str = ""
     core_issue: str = ""
     key_points: list[str] = field(default_factory=list)
     ratio_decidendi: str = ""
@@ -361,10 +363,10 @@ def _locate_body_text(text: str) -> str:
     )
     body = text[matches[-1].end() :] if matches else text
 
-    # Strip leading date lines, "PER: <Judge>" lines, and single-line ALL-CAPS judge/author headers
+    # Strip leading date lines, "PER: <Judge>" lines, "ORDER" heading, and single-line ALL-CAPS judge/author headers
     leading_ci_noise = (
         r"^[ \t]*(?:DATE[ \t]*[:\-]?[ \t]*)?\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4}[ \t]*(?:\n|$)",
-        r"^[ \t]*(?:PER[ \t]*:[^\n]{2,70}|ORDERSHEET)[ \t]*(?:\n|$)",
+        r"^[ \t]*(?:PER[ \t]*:[^\n]{2,70}|ORDERSHEET|ORDER)[ \t]*(?:\n|$)",
     )
     leading_cs_author = (
         r"^[ \t]*(?:HON'BLE[ \t]+|JUSTICE[ \t]+|DR\.?[ \t]+|SHRI[ \t]+|MS\.?[ \t]+)*"
@@ -400,13 +402,19 @@ def _locate_body_text(text: str) -> str:
         flags=re.IGNORECASE,
     )
     body = re.sub(
-        r"\n[ \t]*DRAFT[ \t]*\n[ \t]*Remarks[\s\S]{0,600}$",
+        r"\n\s*(?:Sd/?-?\s*\n\s*)?(?:\([A-Z.\s]{3,45}\)\s*\n\s*){1,2}(?:MEMBER|PRESIDENT)[\s\S]{0,600}$",
         "",
         body,
         flags=re.IGNORECASE,
     )
     body = re.sub(
-        r"\n\s*\([A-Z.\s]{3,45}\)\s*\n\s*(?:MEMBER|PRESIDENT)[\s\S]{0,400}$",
+        r"\n[ \t]*Sd/?-?[ \t]*\n[ \t]*(?:\([A-Z.\s]{3,45}\)[ \t]*\n?){1,2}[\s\S]{0,350}$",
+        "",
+        body,
+        flags=re.IGNORECASE,
+    )
+    body = re.sub(
+        r"\n[ \t]*DRAFT[ \t]*\n[ \t]*Remarks[\s\S]{0,600}$",
         "",
         body,
         flags=re.IGNORECASE,
@@ -496,8 +504,26 @@ def _strip_quoted_blocks(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _extract_cover_order_target(body_text: str) -> tuple[bool, str]:
+    """Detect 'For order, see order of date in <Type> Appeal No. <Num> of <Year>' cover orders."""
+    m = re.search(
+        r"\bFor\s+order\s*,\s*see\s+(?:order\s+of\s+date\s+in\s+)?"
+        r"(CUSTOMS?|CENTRAL\s+EXCISE|EXCISE|SERVICE\s+TAX|ANTI-?DUMPING|CST)\s+"
+        r"APPEAL\s+NO\.?\s*[:\-]?\s*(\d{1,7})\s+OF\s+(\d{4})\b",
+        body_text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return False, ""
+    kind_raw = re.sub(r"\s+", " ", m.group(1).upper())
+    if kind_raw == "CUSTOM":
+        kind_raw = "CUSTOMS"
+    prefix = APPEAL_PREFIX_MAP.get(kind_raw, "O")
+    return True, f"{prefix}/{m.group(2)}/{m.group(3)}"
+
+
 def _extract_final_operative_paragraph(body_text: str) -> str:
-    """Return ONLY the final operative paragraph for the main appeal, skipping misc-only trailing paragraphs."""
+    """Return the final operative paragraph for the main appeal (including preceding context when ending with bare 'disposed off')."""
     if not body_text or not body_text.strip():
         return ""
     para_text = re.sub(r"\n(?=(?:\d{1,3}(?:\.\d{1,2})?\.|[a-z]\))\s+[A-Z])", "\n\n", body_text.strip())
@@ -510,11 +536,28 @@ def _extract_final_operative_paragraph(body_text: str) -> str:
         r"cross[\-\s]?objection[s]?|early\s+hearing|condonation\s+of\s+delay|\bM\.?A\.?\b|\bC\.?O\.?D\.?\b)\b",
         re.IGNORECASE,
     )
-    for para in reversed(paragraphs):
+    liberty_only_pat = re.compile(
+        r"\bliberty\s+to\s+approach\b.*\brestoration\b",
+        re.IGNORECASE,
+    )
+
+    chosen_idx = len(paragraphs) - 1
+    for idx in range(len(paragraphs) - 1, -1, -1):
+        para = paragraphs[idx]
+        if liberty_only_pat.search(para) and not re.search(r"\b(?:dismissed|allowed|remanded|withdrawn)\b", para, re.IGNORECASE):
+            continue
         if misc_only_pat.search(para) and not re.search(r"\bappeal[s]?\b", para, re.IGNORECASE):
             continue
-        return para
-    return paragraphs[-1]
+        chosen_idx = idx
+        break
+
+    final_para = paragraphs[chosen_idx]
+    # If the final paragraph is a bare "The appeal is disposed of/off" wrapper, include the preceding paragraph
+    # so partial allowance, modification, or remand right before it is never hidden.
+    if chosen_idx > 0 and len(final_para) < 160 and re.search(r"\bdisposed\s+off?\b", final_para, re.IGNORECASE):
+        if not re.search(r"\b(?:allowed|dismissed|remand|withdrawn|modification|partly)\b", final_para, re.IGNORECASE):
+            return f"{paragraphs[chosen_idx - 1]} {final_para}"
+    return final_para
 
 
 def _classify_disposition(body_text: str, sentences: list[str] | None = None) -> str:
@@ -536,7 +579,7 @@ def _classify_disposition(body_text: str, sentences: list[str] | None = None) ->
         return "Dismissed"
     if re.search(
         r"\b(?:appeal[s]?\s+(?:is|are|stands?|stand)[,\s]+(?:(?:accordingly|therefore)[,\s]+)?(?:partly\s+allowed|allowed\s+in\s+part|partially\s+allowed)|"
-        r"partly\s+allowed|allowed\s+in\s+part)\b",
+        r"partly\s+allowed|allowed\s+in\s+part|partially\s+allowed)\b",
         zone,
     ):
         return "Partly Allowed"
@@ -549,23 +592,31 @@ def _classify_disposition(body_text: str, sentences: list[str] | None = None) ->
         return "Withdrawn"
     if re.search(
         r"\bby\s+way\s+of\s+remand\b|"
+        r"\ballowing\s+the\s+remand\b|"
         r"\bmatter\s+is\s+remanded\b|"
-        r"\bremand(?:ed)?\s+(?:back|the\s+matter|to\s+the|for\s+(?:fresh|de\s*novo|re-?adjudication|adjudicating))",
+        r"\bremand(?:ed)?\s+(?:back|the\s+matter|to\s+the|for\s+(?:fresh|de\s*novo|re-?adjudication|adjudicating))|"
+        r"\b(?:check\s+the\s+veracity|requantif(?:y|ication))\b",
         zone,
     ):
         return "Remanded"
+    # Modification / partial relief in the same operative paragraph (not hidden by trailing "disposed off")
+    if re.search(r"\bwith\s+(?:the\s+)?modification\b", zone) or (
+        re.search(r"\bupheld\b", zone) and re.search(r"\b(?:set\s+aside|dropped|limited\s+to|reduced\s+to)\b", zone)
+    ):
+        return "Partly Allowed"
     if re.search(
         r"\bappeal[s]?\s+(?:filed\s+by\s+(?:the\s+)?(?:appellant|revenue|department|assessee)[s]?\s+)?(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+(?:dismissed|rejected)\b|"
         r"\b(?:we|to)\s+dismiss\s+the\s+appeal[s]?\b|"
         r"\bdismiss\s+the\s+appeal[s]?\b|"
-        r"\bappeal[s]?\s+(?:dismissed|fails?)\b",
+        r"\bappeal[s]?\s+(?:dismissed|fails?)\b|"
+        r"\bdismissed\s+for\s+non[\-\s]?prosecution\b",
         zone,
     ):
         return "Dismissed"
     if re.search(
         r"\bappeal[s]?\s+(?:filed\s+by\s+(?:the\s+)?(?:appellant|revenue|department|assessee)[s]?\s+)?(?:is|are|stands?|stand)(?:[,\s]+(?:accordingly|therefore|hereby))?[,\s]+allowed\b|"
-        r"\b(?:we|to|by)\s+(?:allow|allowing)\s+the\s+appeal[s]?\b|"
-        r"\ballow\s+the\s+appeal[s]?\b|"
+        r"\b(?:we|to|by)\s+(?:allow|allowing)\s+(?:(?:all\s+)?(?:the\s+)?)?appeal[s]?\b|"
+        r"\ballow\s+(?:(?:all\s+)?(?:the\s+)?)?appeal[s]?\b|"
         r"\bappeal[s]?\s+(?:allowed|succeed[s]?)\b",
         zone,
     ):
@@ -1076,8 +1127,11 @@ def extract_with_rules(text: str, case_no: str = "") -> ExtractedOrderInsights:
     final_order_no, coram, doh, dod = _extract_header_metadata(cleaned)
     body = _locate_body_text(cleaned)
     sentences = _split_sentences(body)
+    is_cover_order, lead_case_no = _extract_cover_order_target(body)
 
     core_issue = _extract_core_issue(sentences, related_appeals, all_appellants)
+    if is_cover_order and lead_case_no and f"Lead: {lead_case_no}" not in core_issue:
+        core_issue = f"[Cover Order -> Lead: {lead_case_no}] {core_issue}"
     key_points, ratio = _extract_key_points_and_ratio(sentences, core_issue, pairs, related_appeals)
     disposition = _classify_disposition(body, sentences)
     sections_cited = _extract_sections_cited(cleaned, case_no=case_no)
@@ -1091,6 +1145,8 @@ def extract_with_rules(text: str, case_no: str = "") -> ExtractedOrderInsights:
         related_appeals=related_appeals,
         all_appellants=all_appellants,
         appeal_appellant_pairs=pairs,
+        is_cover_order=is_cover_order,
+        lead_case_no=lead_case_no,
         core_issue=core_issue,
         key_points=key_points,
         ratio_decidendi=ratio,
