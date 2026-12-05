@@ -357,7 +357,8 @@ class Database:
         status: str = "processed",
     ) -> None:
         now = _utc_now()
-        needs_gemini = 0 if str(extraction_method).startswith("gemini") else 1
+        method_lower = str(extraction_method).lower()
+        needs_gemini = 0 if (method_lower.startswith("gemini") or "flash" in method_lower) else 1
         with self.connect() as conn:
             conn.execute(
                 """
@@ -470,7 +471,7 @@ class Database:
         params: list[Any] = []
         where = ["full_text != ''"]
         if only_needs_gemini:
-            where.append("(needs_gemini = 1 OR extraction_method NOT LIKE 'gemini%')")
+            where.append("(needs_gemini = 1 OR (extraction_method NOT LIKE 'gemini%' AND extraction_method NOT LIKE '%flash%'))")
         if benches:
             placeholders = ",".join("?" for _ in benches)
             where.append(f"bench IN ({placeholders})")

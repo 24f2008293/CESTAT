@@ -32,7 +32,7 @@ _DISPOSITION_CANONICAL: dict[str, str] = {d.lower(): d for d in ALLOWED_DISPOSIT
 
 
 class GeminiQuotaExhausted(RuntimeError):
-    """Raised when Gemini daily free-tier quota is exhausted."""
+    """Raised when Gemini daily free-tier quota is exhausted or a fatal 401/403/404 stops the run."""
 
 
 class GeminiRateLimiter:
@@ -1244,6 +1244,7 @@ def extract_with_gemini(
     if not key:
         return None
 
+    model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
     active_limiter = limiter or DEFAULT_GEMINI_LIMITER
     if active_limiter.quota_exhausted:
         if raise_on_quota:
@@ -1273,7 +1274,7 @@ def extract_with_gemini(
         f"Full Order Text:\n{body}"
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
@@ -1313,7 +1314,7 @@ def extract_with_gemini(
                 disposition=disp,
                 sections_cited=[str(x).strip() for x in (parsed.get("sections_cited") or rule_baseline.sections_cited) if str(x).strip()][:12],
                 cases_cited=[str(x).strip() for x in (parsed.get("cases_cited") or rule_baseline.cases_cited) if str(x).strip()][:8],
-                extractor_used="gemini-2.5-flash",
+                extractor_used=model,
             )
         except GeminiQuotaExhausted:
             if raise_on_quota:
@@ -1322,6 +1323,12 @@ def extract_with_gemini(
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             body_err = exc.response.text[:300]
+            if status in (401, 403, 404):
+                active_limiter.mark_quota_exhausted()
+                logger.warning("Gemini fatal HTTP %s (%s) for %s; stopping run: %s", status, model, case_no, body_err)
+                if raise_on_quota:
+                    raise GeminiQuotaExhausted(f"Gemini HTTP {status} ({model}) stopped run.") from exc
+                return None
             if _is_daily_quota_error(status, exc.response.text):
                 active_limiter.mark_quota_exhausted()
                 logger.warning("Gemini daily quota exhausted for %s (HTTP %s).", case_no, status)

@@ -640,3 +640,50 @@ def test_gemini_daily_quota_stops_cleanly_and_marks_fallback(tmp_path, monkeypat
     assert len(db.get_orders_for_reextract(only_needs_gemini=True)) == 2
     DEFAULT_GEMINI_LIMITER.reset()
 
+
+def test_gemini_fatal_404_stops_whole_run_after_one_call(tmp_path, monkeypatch) -> None:
+    from scraper.db import Database
+    from scraper.orchestrator import reextract_stored_orders
+
+    DEFAULT_GEMINI_LIMITER.reset()
+    req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+    calls = {"n": 0, "url": ""}
+
+    class _Resp404:
+        status_code = 404
+        headers: dict = {}
+        text = '{"error":{"code":404,"message":"model not found"}}'
+
+        def raise_for_status(self) -> None:
+            raise httpx.HTTPStatusError("404", request=req, response=self)  # type: ignore[arg-type]
+
+    def _fake_post(url, json=None, timeout=None):
+        calls["n"] += 1
+        calls["url"] = url
+        return _Resp404()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    db = Database(tmp_path / "fatal404.db")
+    for idx in (1, 2, 3):
+        oid, _ = db.upsert_order_metadata(
+            bench="DELHI",
+            bench_id="107079",
+            case_no=f"C/90{idx}/2024",
+            appellant=f"APP {idx}",
+            respondent="COMM",
+            order_date="04/11/2024",
+            order_date_iso="2024-11-04",
+            pdf_rel_url=f"./weborders/file/delhi/{idx}",
+            pdf_full_url=f"https://cestat.gov.in/weborders/file/delhi/{idx}",
+        )
+        db.update_order_extraction(oid, extraction_method="rules+pymupdf", full_text="1. The appeal is allowed.", status="processed")
+
+    updated = reextract_stored_orders(db=db, use_gemini=True, only_needs_gemini=True, stop_on_quota=True)
+    assert updated == 0
+    assert calls["n"] == 1
+    assert "models/gemini-3.5-flash-lite:generateContent" in calls["url"]
+    DEFAULT_GEMINI_LIMITER.reset()
+
