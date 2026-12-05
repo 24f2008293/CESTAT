@@ -7,7 +7,14 @@ import re
 
 import httpx
 
-from extractor.key_points_extractor import _locate_body_text, extract_with_gemini, extract_with_rules
+from extractor.key_points_extractor import (
+    DEFAULT_GEMINI_LIMITER,
+    GeminiQuotaExhausted,
+    GeminiRateLimiter,
+    _locate_body_text,
+    extract_with_gemini,
+    extract_with_rules,
+)
 
 
 CASE_C_51996_2024 = """
@@ -531,4 +538,105 @@ def test_cover_order_links_and_copies_lead_issue_and_ratio(tmp_path) -> None:
     assert cov["lead_case_no"] == "E/50931/2020"
     assert "clandestine removal" in cov["core_issue"].lower()
     assert "uncorroborated third-party records" in cov["ratio_decidendi"].lower()
+
+
+def test_gemini_full_text_unknown_disposition_and_429_backoff(monkeypatch) -> None:
+    captured_prompts: list[str] = []
+    calls = {"n": 0}
+    long_body = "1. " + ("Customs valuation dispute on imported machinery. " * 450) + "\n2. Submissions heard."
+    req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict | str, headers: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {}
+            self.text = json.dumps(body) if isinstance(body, dict) else body
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=req, response=self)  # type: ignore[arg-type]
+
+        def json(self) -> dict:
+            return self._body  # type: ignore[return-value]
+
+    import json
+    import time as time_mod
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _: None)
+
+    def _fake_post(url, json=None, timeout=None):
+        calls["n"] += 1
+        captured_prompts.append(json["contents"][0]["parts"][0]["text"])
+        if calls["n"] == 1:
+            return _FakeResp(429, "Rate limit RPM exceeded", headers={"Retry-After": "1"})
+        return _FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"core_issue":"Valuation issue","key_points":["Point 1."],"ratio_decidendi":"","disposition":"Unknown","sections_cited":[],"cases_cited":[]}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    limiter = GeminiRateLimiter(min_interval_sec=0.0, max_429_retries=2)
+    res = extract_with_gemini(long_body, case_no="C/777/2024", api_key="fake-key", limiter=limiter)
+    assert res is not None
+    assert calls["n"] == 2
+    assert res.disposition == "Unknown"
+    assert len(captured_prompts[0]) > 20000  # Full text sent without 18k truncation
+
+
+def test_gemini_daily_quota_stops_cleanly_and_marks_fallback(tmp_path, monkeypatch) -> None:
+    from scraper.db import Database
+    from scraper.orchestrator import reextract_stored_orders
+
+    DEFAULT_GEMINI_LIMITER.reset()
+    req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+
+    class _QuotaResp:
+        status_code = 429
+        headers: dict = {}
+        text = '{"error":{"message":"Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel"}}'
+
+        def raise_for_status(self) -> None:
+            raise httpx.HTTPStatusError("quota", request=req, response=self)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: _QuotaResp())
+
+    db = Database(tmp_path / "quota.db")
+    for idx in (1, 2):
+        oid, _ = db.upsert_order_metadata(
+            bench="DELHI",
+            bench_id="107079",
+            case_no=f"C/80{idx}/2024",
+            appellant=f"APP {idx}",
+            respondent="COMM",
+            order_date="04/11/2024",
+            order_date_iso="2024-11-04",
+            pdf_rel_url=f"./weborders/file/delhi/{idx}",
+            pdf_full_url=f"https://cestat.gov.in/weborders/file/delhi/{idx}",
+        )
+        db.update_order_extraction(
+            oid,
+            extraction_method="rules+pymupdf",
+            full_text="1. The appeal is allowed.",
+            status="processed",
+        )
+
+    updated = reextract_stored_orders(db=db, use_gemini=True, only_needs_gemini=True, stop_on_quota=True)
+    assert updated == 0
+    assert DEFAULT_GEMINI_LIMITER.quota_exhausted is True
+    assert len(db.get_orders_for_reextract(only_needs_gemini=True)) == 2
+    DEFAULT_GEMINI_LIMITER.reset()
 

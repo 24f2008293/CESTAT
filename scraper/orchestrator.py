@@ -9,11 +9,19 @@ from pathlib import Path
 import re
 from typing import Iterable
 
-from extractor.key_points_extractor import extract_key_points
+from dotenv import load_dotenv
+
+from extractor.key_points_extractor import (
+    DEFAULT_GEMINI_LIMITER,
+    GeminiQuotaExhausted,
+    extract_key_points,
+)
 from extractor.text_parser import extract_text_from_pdf
 from scraper.benches import BENCHES, normalize_bench
 from scraper.client import CestatClient, OrderRecord
 from scraper.db import DEFAULT_DB_PATH, Database
+
+load_dotenv()
 
 DEFAULT_PDF_DIR = Path(__file__).resolve().parent.parent / "data" / "pdfs"
 
@@ -295,16 +303,30 @@ def reextract_stored_orders(
     benches: list[str] | None = None,
     limit: int | None = None,
     use_gemini: bool = True,
+    only_needs_gemini: bool = False,
+    stop_on_quota: bool = True,
 ) -> int:
     """Re-run key-point extraction using stored full_text without downloading PDFs."""
-    orders = db.get_orders_for_reextract(limit=limit, benches=benches)
+    orders = db.get_orders_for_reextract(
+        limit=limit,
+        benches=benches,
+        only_needs_gemini=only_needs_gemini,
+    )
     updated = 0
     for order in orders:
-        insights = extract_key_points(
-            order["full_text"],
-            case_no=order["case_no"],
-            use_gemini=use_gemini,
-        )
+        try:
+            insights = extract_key_points(
+                order["full_text"],
+                case_no=order["case_no"],
+                use_gemini=use_gemini,
+                raise_on_quota=bool(use_gemini and stop_on_quota),
+            )
+        except GeminiQuotaExhausted:
+            print(
+                f"Gemini daily quota exhausted after {DEFAULT_GEMINI_LIMITER.quota_used} requests; "
+                f"stopping cleanly (remaining orders stay marked for next run)."
+            )
+            break
         prior_method = order.get("extraction_method") or ""
         parser_suffix = prior_method.split("+", 1)[1] if "+" in prior_method else "pymupdf"
         db.update_order_extraction(
@@ -379,6 +401,11 @@ def main() -> None:
         action="store_true",
         help="Re-extract key points from stored full_text in DB without fetching PDFs",
     )
+    parser.add_argument(
+        "--resume-gemini",
+        action="store_true",
+        help="With --reextract, process only orders that still need Gemini extraction",
+    )
     parser.add_argument("--no-gemini", action="store_true", help="Force rule-based extraction")
     parser.add_argument(
         "--max-order-retries",
@@ -399,6 +426,7 @@ def main() -> None:
             benches=benches_norm,
             limit=args.limit or None,
             use_gemini=not args.no_gemini,
+            only_needs_gemini=args.resume_gemini,
         )
         print(f"Re-extracted {updated} orders from stored full_text.")
         return

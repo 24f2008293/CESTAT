@@ -6,13 +6,87 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 
+from dotenv import load_dotenv
 import httpx
 
 from scraper.benches import infer_appeal_type
 
+load_dotenv()
+
 logger = logging.getLogger(__name__)
+
+ALLOWED_DISPOSITIONS: tuple[str, ...] = (
+    "Allowed",
+    "Partly Allowed",
+    "Dismissed",
+    "Remanded",
+    "Withdrawn",
+    "Disposed",
+    "Unknown",
+)
+_DISPOSITION_CANONICAL: dict[str, str] = {d.lower(): d for d in ALLOWED_DISPOSITIONS}
+
+
+class GeminiQuotaExhausted(RuntimeError):
+    """Raised when Gemini daily free-tier quota is exhausted."""
+
+
+class GeminiRateLimiter:
+    """Thread-safe throttle, 429 backoff, and daily-quota stop tracker for Gemini API."""
+
+    def __init__(self, min_interval_sec: float | None = None, max_429_retries: int = 3) -> None:
+        self.min_interval_sec = (
+            float(os.getenv("GEMINI_MIN_INTERVAL_SEC", "4.2"))
+            if min_interval_sec is None
+            else float(min_interval_sec)
+        )
+        self.max_429_retries = max_429_retries
+        self._lock = threading.Lock()
+        self._last_call_ts = 0.0
+        self.quota_used = 0
+        self.quota_exhausted = False
+
+    def reset(self) -> None:
+        with self._lock:
+            self.quota_used = 0
+            self.quota_exhausted = False
+            self._last_call_ts = 0.0
+
+    def wait_slot(self) -> None:
+        with self._lock:
+            if self.quota_exhausted:
+                raise GeminiQuotaExhausted("Gemini daily quota exhausted.")
+            now = time.monotonic()
+            elapsed = now - self._last_call_ts
+            if self._last_call_ts > 0 and elapsed < self.min_interval_sec:
+                time.sleep(self.min_interval_sec - elapsed)
+            self._last_call_ts = time.monotonic()
+            self.quota_used += 1
+
+    def mark_quota_exhausted(self) -> None:
+        with self._lock:
+            self.quota_exhausted = True
+
+
+DEFAULT_GEMINI_LIMITER = GeminiRateLimiter()
+
+
+def _is_daily_quota_error(status_code: int, body_text: str) -> bool:
+    if status_code not in (429, 403):
+        return False
+    lower = (body_text or "").lower()
+    daily_markers = (
+        "generaterequestsperday",
+        "perday",
+        "daily",
+        "quota_limit_value\": \"0\"",
+        "rpd",
+    )
+    return any(m in lower for m in daily_markers)
 
 ABBREVIATIONS = (
     "M/s",
@@ -1157,32 +1231,46 @@ def extract_with_rules(text: str, case_no: str = "") -> ExtractedOrderInsights:
     )
 
 
-def extract_with_gemini(text: str, case_no: str = "", api_key: str | None = None) -> ExtractedOrderInsights | None:
+def extract_with_gemini(
+    text: str,
+    case_no: str = "",
+    api_key: str | None = None,
+    limiter: GeminiRateLimiter | None = None,
+    raise_on_quota: bool = False,
+) -> ExtractedOrderInsights | None:
     """Use Gemini 2.5 Flash via REST API when GEMINI_API_KEY is configured."""
+    load_dotenv()
     key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
     if not key:
+        return None
+
+    active_limiter = limiter or DEFAULT_GEMINI_LIMITER
+    if active_limiter.quota_exhausted:
+        if raise_on_quota:
+            raise GeminiQuotaExhausted("Gemini daily quota exhausted.")
         return None
 
     rule_baseline = extract_with_rules(text, case_no=case_no)
     cleaned = _strip_headers_and_footnotes(text, case_no=case_no, related_appeals=rule_baseline.related_appeals)
     body = _locate_body_text(cleaned)
-    excerpt = body[:18000] if len(body) <= 18000 else body[:9000] + "\n...\n" + body[-9000:]
 
     prompt = (
         "You are a senior Indian indirect tax legal analyst summarizing a CESTAT Final Order.\n"
         "Rules:\n"
         "1. Do NOT include page headers, case numbers, dates, 'PER:' lines, judge names, or footnotes.\n"
-        "2. For disposition, read the operative paragraph ('appeal is allowed' / 'to allow the appeal' -> 'Allowed'; 'allowed by way of remand' -> 'Remanded').\n"
-        "3. ratio_decidendi MUST be the tribunal's underlying legal reasoning/principle, NEVER a copy or paraphrase of any bullet in key_points; leave empty string \"\" if unsure (e.g. withdrawals/concessions).\n"
+        "2. For disposition, read ONLY the final operative paragraph ('appeal is allowed' / 'to allow the appeal' -> 'Allowed'; "
+        "'allowed by way of remand' -> 'Remanded'; 'non-prosecution' -> 'Dismissed'; if unclear return 'Unknown').\n"
+        "3. ratio_decidendi MUST be the tribunal's underlying legal reasoning/principle, NEVER a copy or paraphrase of any bullet in key_points; "
+        "leave empty string \"\" if unsure (e.g. withdrawals/concessions).\n"
         "4. For common orders involving multiple appeals/appellants, capture findings for each appellant.\n"
         "5. For sections_cited, deduplicate and attach the full Act or Regulation name (e.g., 'Regulation 10(n) of CBLR, 2018', 'Section 112 of Customs Act, 1962').\n\n"
         "Return ONLY valid JSON with keys:\n"
         '{"core_issue": string, "key_points": [3 to 5 complete sentences], '
-        '"ratio_decidendi": string, "disposition": one of ["Allowed","Partly Allowed","Dismissed","Remanded","Withdrawn","Disposed"], '
+        '"ratio_decidendi": string, "disposition": one of ["Allowed","Partly Allowed","Dismissed","Remanded","Withdrawn","Disposed","Unknown"], '
         '"sections_cited": [strings], "cases_cited": [strings]}\n\n'
         f"Appeals: {', '.join(rule_baseline.related_appeals) or case_no}\n"
         f"Appellants: {', '.join(rule_baseline.all_appellants)}\n"
-        f"Order Text:\n{excerpt}"
+        f"Full Order Text:\n{body}"
     )
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
@@ -1191,48 +1279,85 @@ def extract_with_gemini(text: str, case_no: str = "", api_key: str | None = None
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }
 
-    try:
-        resp = httpx.post(url, json=payload, timeout=30.0)
-        resp.raise_for_status()
-        data = resp.json()
-        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = json.loads(raw_text)
-        kps = [str(x).strip() for x in (parsed.get("key_points") or rule_baseline.key_points) if str(x).strip()][:6]
-        ratio = str(parsed.get("ratio_decidendi") or "").strip()
-        if ratio and any(_token_overlap(ratio, kp) > 0.7 for kp in kps):
-            ratio = ""
-        return ExtractedOrderInsights(
-            final_order_no=rule_baseline.final_order_no,
-            coram=rule_baseline.coram,
-            date_of_hearing=rule_baseline.date_of_hearing,
-            date_of_decision=rule_baseline.date_of_decision,
-            related_appeals=rule_baseline.related_appeals,
-            all_appellants=rule_baseline.all_appellants,
-            core_issue=str(parsed.get("core_issue") or rule_baseline.core_issue).strip(),
-            key_points=kps,
-            ratio_decidendi=ratio,
-            disposition=str(parsed.get("disposition") or rule_baseline.disposition).strip(),
-            sections_cited=[str(x).strip() for x in (parsed.get("sections_cited") or rule_baseline.sections_cited) if str(x).strip()][:12],
-            cases_cited=[str(x).strip() for x in (parsed.get("cases_cited") or rule_baseline.cases_cited) if str(x).strip()][:8],
-            extractor_used="gemini-2.5-flash",
-        )
-    except httpx.HTTPStatusError as exc:
-        logger.warning(
-            "Gemini extraction HTTP %s for %s: %s",
-            exc.response.status_code,
-            case_no,
-            exc.response.text[:300],
-        )
-        return None
-    except Exception as exc:
-        logger.warning("Gemini extraction failed for %s: %s", case_no, exc)
-        return None
+    for attempt in range(active_limiter.max_429_retries + 1):
+        try:
+            active_limiter.wait_slot()
+            resp = httpx.post(url, json=payload, timeout=45.0)
+            resp.raise_for_status()
+            data = resp.json()
+            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = json.loads(raw_text)
+            kps = [str(x).strip() for x in (parsed.get("key_points") or rule_baseline.key_points) if str(x).strip()][:6]
+            ratio = str(parsed.get("ratio_decidendi") or "").strip()
+            if ratio and any(_token_overlap(ratio, kp) > 0.7 for kp in kps):
+                ratio = ""
+            raw_disp = str(parsed.get("disposition") or "").strip()
+            disp = _DISPOSITION_CANONICAL.get(raw_disp.lower(), "Unknown")
+            core_issue = str(parsed.get("core_issue") or rule_baseline.core_issue).strip()
+            if rule_baseline.is_cover_order and rule_baseline.lead_case_no and f"Lead: {rule_baseline.lead_case_no}" not in core_issue:
+                core_issue = f"[Cover Order -> Lead: {rule_baseline.lead_case_no}] {core_issue}"
+
+            return ExtractedOrderInsights(
+                final_order_no=rule_baseline.final_order_no,
+                coram=rule_baseline.coram,
+                date_of_hearing=rule_baseline.date_of_hearing,
+                date_of_decision=rule_baseline.date_of_decision,
+                related_appeals=rule_baseline.related_appeals,
+                all_appellants=rule_baseline.all_appellants,
+                appeal_appellant_pairs=rule_baseline.appeal_appellant_pairs,
+                is_cover_order=rule_baseline.is_cover_order,
+                lead_case_no=rule_baseline.lead_case_no,
+                core_issue=core_issue,
+                key_points=kps,
+                ratio_decidendi=ratio,
+                disposition=disp,
+                sections_cited=[str(x).strip() for x in (parsed.get("sections_cited") or rule_baseline.sections_cited) if str(x).strip()][:12],
+                cases_cited=[str(x).strip() for x in (parsed.get("cases_cited") or rule_baseline.cases_cited) if str(x).strip()][:8],
+                extractor_used="gemini-2.5-flash",
+            )
+        except GeminiQuotaExhausted:
+            if raise_on_quota:
+                raise
+            return None
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            body_err = exc.response.text[:300]
+            if _is_daily_quota_error(status, exc.response.text):
+                active_limiter.mark_quota_exhausted()
+                logger.warning("Gemini daily quota exhausted for %s (HTTP %s).", case_no, status)
+                if raise_on_quota:
+                    raise GeminiQuotaExhausted("Gemini daily quota exhausted.") from exc
+                return None
+            if status in (429, 503) and attempt < active_limiter.max_429_retries:
+                retry_after = exc.response.headers.get("Retry-After", "")
+                delay = float(retry_after) if retry_after.isdigit() else float(5 * (2 ** attempt))
+                logger.warning("Gemini HTTP %s for %s; backing off %.1fs (attempt %d).", status, case_no, delay, attempt + 1)
+                time.sleep(min(delay, 60.0))
+                continue
+            if status == 429:
+                active_limiter.mark_quota_exhausted()
+                logger.warning("Gemini HTTP 429 retries exhausted for %s; stopping Gemini for this run.", case_no)
+                if raise_on_quota:
+                    raise GeminiQuotaExhausted("Gemini 429 retries exhausted.") from exc
+                return None
+            logger.warning("Gemini extraction HTTP %s for %s: %s", status, case_no, body_err)
+            return None
+        except Exception as exc:
+            logger.warning("Gemini extraction failed for %s: %s", case_no, exc)
+            return None
+    return None
 
 
-def extract_key_points(text: str, case_no: str = "", use_gemini: bool = True) -> ExtractedOrderInsights:
-    """Extract structured legal key points using Gemini if configured, else rule-based NLP."""
-    if use_gemini and os.getenv("GEMINI_API_KEY", "").strip():
-        ai_result = extract_with_gemini(text, case_no=case_no)
+def extract_key_points(
+    text: str,
+    case_no: str = "",
+    use_gemini: bool = True,
+    raise_on_quota: bool = False,
+) -> ExtractedOrderInsights:
+    """Extract structured legal key points using Gemini as primary, with rules only as fallback."""
+    load_dotenv()
+    if use_gemini and os.getenv("GEMINI_API_KEY", "").strip() and not DEFAULT_GEMINI_LIMITER.quota_exhausted:
+        ai_result = extract_with_gemini(text, case_no=case_no, raise_on_quota=raise_on_quota)
         if ai_result is not None:
             return ai_result
     return extract_with_rules(text, case_no=case_no)

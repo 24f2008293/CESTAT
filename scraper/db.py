@@ -122,6 +122,7 @@ class Database:
                     all_appellants TEXT NOT NULL DEFAULT '[]',
                     is_cover_order INTEGER NOT NULL DEFAULT 0,
                     lead_case_no TEXT NOT NULL DEFAULT '',
+                    needs_gemini INTEGER NOT NULL DEFAULT 1,
                     pdf_rel_url TEXT NOT NULL DEFAULT '',
                     pdf_full_url TEXT NOT NULL UNIQUE,
                     local_pdf_path TEXT NOT NULL DEFAULT '',
@@ -251,6 +252,10 @@ class Database:
                 conn.execute(
                     "ALTER TABLE orders ADD COLUMN lead_case_no TEXT NOT NULL DEFAULT ''"
                 )
+            if "needs_gemini" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE orders ADD COLUMN needs_gemini INTEGER NOT NULL DEFAULT 1"
+                )
 
     def upsert_order_metadata(
         self,
@@ -352,6 +357,7 @@ class Database:
         status: str = "processed",
     ) -> None:
         now = _utc_now()
+        needs_gemini = 0 if str(extraction_method).startswith("gemini") else 1
         with self.connect() as conn:
             conn.execute(
                 """
@@ -368,6 +374,7 @@ class Database:
                     all_appellants = ?,
                     is_cover_order = ?,
                     lead_case_no = ?,
+                    needs_gemini = ?,
                     core_issue = ?,
                     key_points = ?,
                     ratio_decidendi = ?,
@@ -393,6 +400,7 @@ class Database:
                     _json_dumps(all_appellants),
                     1 if is_cover_order else 0,
                     lead_case_no,
+                    needs_gemini,
                     core_issue,
                     _json_dumps(key_points),
                     ratio_decidendi,
@@ -457,9 +465,12 @@ class Database:
         *,
         limit: int | None = None,
         benches: list[str] | None = None,
+        only_needs_gemini: bool = False,
     ) -> list[dict[str, Any]]:
         params: list[Any] = []
         where = ["full_text != ''"]
+        if only_needs_gemini:
+            where.append("(needs_gemini = 1 OR extraction_method NOT LIKE 'gemini%')")
         if benches:
             placeholders = ",".join("?" for _ in benches)
             where.append(f"bench IN ({placeholders})")
@@ -588,6 +599,7 @@ class Database:
             "all_appellants": _json_loads(row["all_appellants"]) if "all_appellants" in row.keys() else [],
             "is_cover_order": bool(row["is_cover_order"]) if "is_cover_order" in row.keys() else False,
             "lead_case_no": row["lead_case_no"] if "lead_case_no" in row.keys() else "",
+            "needs_gemini": bool(row["needs_gemini"]) if "needs_gemini" in row.keys() else True,
             "pdf_rel_url": row["pdf_rel_url"],
             "pdf_full_url": row["pdf_full_url"],
             "has_local_pdf": bool(row["local_pdf_path"] and Path(row["local_pdf_path"]).exists()),
